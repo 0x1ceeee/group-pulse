@@ -162,8 +162,11 @@ def default_settings() -> dict[str, Any]:
         "telegram_api_hash": "",
         "telegram_chats": [],
         "telegram_enabled": False,
-        # 排行榜默认只收“防卖出检查”明确的币；开启后才允许未知状态补位。
-        "board_allow_unverified": False,
+        # 防卖检查未确认的币默认允许补排在已验证币之后；可手动关闭。
+        "board_allow_unverified": True,
+        # 旧版本默认关闭时落盘的 false 需要迁移成新默认值；版本 3 之后
+        # 用户在页面显式关闭的选择会被保留。
+        "settings_revision": 3,
         "gmgn_api_key": "",
         # 市值一律 K / M / B，这个字段只为兼容老配置保留
         "mcap_format": "en",
@@ -474,7 +477,15 @@ def normalize_settings(raw: dict[str, Any]) -> dict[str, Any]:
     if "board_allow_unverified" in raw:
         if not isinstance(raw["board_allow_unverified"], bool):
             raise ValueError("排行榜未验证补位开关必须是布尔值")
-        merged["board_allow_unverified"] = raw["board_allow_unverified"]
+        try:
+            raw_revision = int(raw.get("settings_revision") or 0)
+        except (TypeError, ValueError):
+            raw_revision = 0
+        # 版本 2 及更早没有可靠的显式选择记录；其中的 false 来自旧默认值
+        # 或旧页面回写。迁移到版本 3 时统一打开，之后用户关闭才保留。
+        merged["board_allow_unverified"] = (
+            raw["board_allow_unverified"] if raw_revision >= 3 else True
+        )
     if "compact_ui" in raw:
         if not isinstance(raw["compact_ui"], bool):
             raise ValueError("精简模式开关必须是布尔值")
@@ -588,6 +599,7 @@ def normalize_settings(raw: dict[str, Any]) -> dict[str, Any]:
         "telegram_chats",
         "telegram_enabled",
         "board_allow_unverified",
+        "settings_revision",
         "gmgn_api_key",
         "mcap_format",
     }

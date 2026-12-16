@@ -689,10 +689,10 @@ def test_unscoped_first_sighting_merges_when_only_one_chain_is_known(
     assert store.mention_stats(address, chain="bsc")["total"]["count"] == 3
 
 
-def test_leaderboard_excludes_unknown_security_by_default_but_allows_opt_in(
+def test_leaderboard_allows_unknown_security_by_default_but_supports_opt_out(
     tmp_path: Path,
 ) -> None:
-    """安全未确认默认不上榜；显式开启补位后才展示并标记。"""
+    """安全未确认默认补位并标记；显式关闭后只展示明确安全的币。"""
 
     from grouppulse.server import build_leaderboard
 
@@ -758,22 +758,25 @@ def test_leaderboard_excludes_unknown_security_by_default_but_allows_opt_in(
         )
     )
     symbols = {row["symbol"] for row in rows}
-    assert "UNKNOWN" not in symbols
+    assert "UNKNOWN" in symbols
     assert "DUST" not in symbols
     assert "SAFE" in symbols
     assert diagnostics["complete"] is False
     assert diagnostics["securityUnknown"] == 1
     assert "security_incomplete" in diagnostics["issues"]
-    permissive = asyncio.run(
+    unknown = next(row for row in rows if row["symbol"] == "UNKNOWN")
+    assert unknown["securityVerified"] is False
+    strict = asyncio.run(
         build_leaderboard(
             store,
             index,
-            settings={"board_allow_unverified": True},
+            settings={"board_allow_unverified": False},
             board_min_mentions=1,
         )
     )
-    unknown = next(row for row in permissive if row["symbol"] == "UNKNOWN")
-    assert unknown["securityVerified"] is False
+    strict_symbols = {row["symbol"] for row in strict}
+    assert "UNKNOWN" not in strict_symbols
+    assert "SAFE" in strict_symbols
 
 
 def test_leaderboard_solana_uses_liquidity_when_honeypot_unknown(tmp_path: Path) -> None:
@@ -1569,7 +1572,7 @@ def test_leaderboard_discards_inflight_build_after_settings_change(
     client.get("/api/leaderboard", params={"refresh": 1, "background": 1})
     try:
         assert started.wait(1)
-        client.put("/api/settings", json={"board_allow_unverified": True})
+        client.put("/api/settings", json={"board_allow_unverified": False})
     finally:
         release.set()
 
@@ -1708,6 +1711,222 @@ def test_leaderboard_returns_rows_when_kline_enrichment_stalls(
     assert diagnostics["timeBudgetExhausted"] is True
     assert diagnostics["requiredTimeBudgetExhausted"] is False
     assert diagnostics["klineDeferred"] == 1
+
+
+def test_leaderboard_local_apply_never_calls_remote_sources(
+    tmp_path: Path,
+) -> None:
+    """补全后的榜单应用只能复用本地行情、安全和峰值，不能再扫上游。"""
+
+    from grouppulse.server import build_leaderboard
+
+    store = CardStore(tmp_path / "feed.db")
+    now = int(time.time())
+    address = "0x" + "cb" * 20
+    store.save(
+        {
+            "id": "local-apply",
+            "conversationId": "g1@chatroom",
+            "senderUsername": "wxid_a",
+            "createTime": now - 3600,
+            "receivedAt": (now - 3600) * 1000,
+            "addresses": [address],
+            "cas": [{"address": address}],
+            "tokenCards": [
+                {
+                    "address": address,
+                    "chain": "base",
+                    "symbol": "LOCAL",
+                    "marketCap": 10_000,
+                    "priceUsd": "0.01",
+                    "quoteAt": now - 3599,
+                    "securityStatus": "unknown",
+                    "securityCheckedAt": now - 3599,
+                    "launchAt": now - 3600,
+                }
+            ],
+        }
+    )
+
+    class FakeIndex:
+        def cached_quick(self, value: str, chain: str) -> dict:
+            return {
+                "price": 0.25,
+                "mcap": 250_000,
+                "liquidity": 20_000,
+                "symbol": "LOCAL",
+                "launchAt": now - 3600,
+            }
+
+        def cached_security_verdict(self, value: str, chain: str) -> dict:
+            return {"honeypot": "no", "sellTax": 0, "status": "safe"}
+
+        async def prime_quick(self, *args: object, **kwargs: object) -> dict:
+            raise AssertionError("本地应用不应批量查行情")
+
+        async def quick_stats(self, *args: object, **kwargs: object) -> dict:
+            raise AssertionError("本地应用不应逐个查行情")
+
+        async def security_verdict(self, *args: object, **kwargs: object) -> dict:
+            raise AssertionError("本地应用不应查安全接口")
+
+        async def kline_mcap_peak(self, *args: object, **kwargs: object) -> dict:
+            raise AssertionError("本地应用不应查 K 线")
+
+        async def kline_mcap_now(self, *args: object, **kwargs: object) -> dict:
+            raise AssertionError("本地应用不应补查现价")
+
+    diagnostics: dict = {}
+    started = time.monotonic()
+    rows = asyncio.run(
+        build_leaderboard(
+            store,
+            FakeIndex(),
+            diagnostics=diagnostics,
+            board_min_mentions=1,
+            allow_remote=False,
+        )
+    )
+
+    assert time.monotonic() - started < 0.5
+    peak = next(row for row in rows if row["board"] == "peak")
+    assert peak["liveMcap"] == 250_000
+    assert peak["securityVerified"] is True
+    assert diagnostics["candidateScanned"] == 1
+
+
+def test_leaderboard_kline_prefilter_skips_candidates_that_cannot_rank(
+    tmp_path: Path,
+) -> None:
+    """严格模式下，确定超龄或安全未确认的币不应先占 K 线请求。"""
+
+    from grouppulse.server import build_leaderboard
+
+    store = CardStore(tmp_path / "feed.db")
+    now = int(time.time())
+    active = "0x" + "61" * 20
+    stale = "0x" + "62" * 20
+    unknown = "0x" + "63" * 20
+    for suffix, address in (("a", active), ("b", stale), ("c", unknown)):
+        store.save(
+            {
+                "id": "prefilter-" + suffix,
+                "conversationId": "g1@chatroom",
+                "senderUsername": "wxid_" + suffix,
+                "createTime": now - 3600,
+                "receivedAt": (now - 3600) * 1000,
+                "addresses": [address],
+                "cas": [{"address": address}],
+                "tokenCards": [
+                    {
+                        "address": address,
+                        "chain": "base",
+                        "symbol": "T" + suffix,
+                        "marketCap": 10_000,
+                        "quoteAt": now - 3599,
+                        "launchAt": now - 3600,
+                    }
+                ],
+            }
+        )
+
+    kline_calls: list[str] = []
+
+    class FakeIndex:
+        async def quick_stats(
+            self, address: str, chain: str, **kwargs: object
+        ) -> dict:
+            launch = (
+                now - 25 * 3600 if address == stale else now - 3600
+            )
+            return {
+                "mcap": 200_000,
+                "price": 0.2,
+                "liquidity": 20_000,
+                "symbol": "T",
+                "launchAt": launch,
+            }
+
+        def cached_quick(self, address: str, chain: str) -> dict:
+            return {
+                "mcap": 200_000,
+                "price": 0.2,
+                "liquidity": 20_000,
+                "symbol": "T",
+                "launchAt": (
+                    now - 25 * 3600 if address == stale else now - 3600
+                ),
+            }
+
+        def cached_security_verdict(self, address: str, chain: str) -> dict:
+            if address == unknown:
+                return {"honeypot": "", "status": "unknown"}
+            return {"honeypot": "no", "status": "safe", "sellTax": 0}
+
+        async def kline_mcap_peak(self, address: str, *args: object, **kwargs: object) -> dict:
+            kline_calls.append(address)
+            return {"mcap": 300_000, "at": now - 60}
+
+    asyncio.run(
+        build_leaderboard(
+            store,
+            FakeIndex(),
+            settings={"board_allow_unverified": False},
+            board_min_mentions=1,
+        )
+    )
+
+    assert kline_calls == [active]
+
+
+def test_kline_peak_uses_incremental_checkpoint(tmp_path: Path) -> None:
+    """已有峰值水位后只回查重叠区间，并把新峰值继续持久化。"""
+
+    from grouppulse.server import _scan_kline_peak_incremental
+
+    store = CardStore(tmp_path / "feed.db")
+    now = int(time.time())
+    address = "0x" + "64" * 20
+    first_at = now - 7200
+    checked_until = now - 300
+    store.record_board_kline_checkpoint(
+        address,
+        chain="base",
+        first_at=first_at,
+        peak_mcap=900_000,
+        peak_at=first_at + 600,
+        checked_until=checked_until,
+    )
+    calls: list[tuple[str, int, int | None]] = []
+
+    class FakeIndex:
+        async def kline_mcap_peak(
+            self,
+            value: str,
+            chain: str,
+            *,
+            since: int,
+            until: int | None = None,
+        ) -> dict:
+            calls.append((value, since, until))
+            return {"mcap": 1_100_000, "at": now - 30}
+
+    result = asyncio.run(
+        _scan_kline_peak_incremental(
+            FakeIndex(),
+            store,
+            address=address,
+            chain="base",
+            first_at=first_at,
+            until=now,
+        )
+    )
+
+    assert calls == [(address, checked_until - 90, now)]
+    assert result["mcap"] == 1_100_000
+    saved = store.board_kline_checkpoint(address, chain="base")
+    assert saved["peakMcap"] == 1_100_000
+    assert saved["checkedUntil"] == now
 
 
 def test_leaderboard_falls_back_to_gmgn_when_dex_batch_misses(
@@ -1993,6 +2212,49 @@ def test_leaderboard_background_refresh_returns_snapshot_then_rows(
     assert payload["rows"][0]["symbol"] == "LATE"
 
 
+def test_background_repair_applies_using_local_cache_only(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """补全后的最终应用不得再次远程扫描。"""
+
+    from grouppulse import server as server_mod
+
+    remote_flags: list[bool] = []
+
+    async def build(*args: object, **kwargs: object) -> list[dict[str, object]]:
+        remote = bool(kwargs.get("allow_remote", True))
+        remote_flags.append(remote)
+        diagnostics = kwargs.get("diagnostics")
+        repair_plan = kwargs.get("repair_plan")
+        if isinstance(diagnostics, dict):
+            diagnostics["complete"] = True
+        if remote and isinstance(repair_plan, dict):
+            repair_plan["market"] = [
+                {"address": "0x" + "55" * 20, "chain": "base"}
+            ]
+        return [{"board": "peak", "address": "0x" + "55" * 20, "symbol": "LOCAL"}]
+
+    async def repair(*args: object, **kwargs: object) -> None:
+        progress = kwargs.get("progress")
+        if isinstance(progress, dict):
+            progress.update({"complete": True, "phase": "done"})
+
+    monkeypatch.setattr(server_mod, "build_leaderboard", build)
+    monkeypatch.setattr(server_mod, "repair_leaderboard_data", repair)
+
+    client.get("/api/leaderboard", params={"refresh": 1, "background": 1})
+    payload = {}
+    for _ in range(30):
+        time.sleep(0.01)
+        payload = client.get("/api/leaderboard", params={"background": 1}).json()
+        if not payload["refreshing"]:
+            break
+
+    assert payload["refreshing"] is False
+    assert remote_flags == [True, False]
+    assert payload["rows"][0]["symbol"] == "LOCAL"
+
+
 def test_repair_leaderboard_data_waits_for_cooldown_and_fills_all_categories(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2266,10 +2528,10 @@ def test_repair_base_uses_first_known_mcap_after_one_failure(
     assert progress["remaining"]["base"] == 0
 
 
-def test_repair_counts_explicit_unknown_security_as_completed(
+def test_repair_does_not_count_explicit_unknown_security_as_completed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """EVM 安全接口返回未知结论也只查一次，并按已完成移出队列。"""
+    """checkedAt 不等于有结论；EVM 返回 unknown 时必须记为放弃补全。"""
 
     from grouppulse import server as server_mod
 
@@ -2303,7 +2565,9 @@ def test_repair_counts_explicit_unknown_security_as_completed(
         )
     )
     assert calls["n"] == 1
-    assert progress["completed"]["security"] == 1
+    assert progress["completed"]["security"] == 0
+    assert progress["abandoned"]["security"] == 1
+    assert progress["abandonedReasons"]["security_unknown"] == 1
     assert progress["remaining"]["security"] == 0
 
 

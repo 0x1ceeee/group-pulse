@@ -68,7 +68,7 @@ const state = {
     ca_feed_groups: [],
     highlight_keywords: [],
     collapse_spam: true,
-    board_allow_unverified: false,
+    board_allow_unverified: true,
     compact_ui: false,
     context_collapsed: true,
   },
@@ -2601,7 +2601,7 @@ async function load() {
     renderAfter: false,
   });
   const [settings, health] = await Promise.all([
-    fetch("/api/settings").then(readJson),
+    fetch("/api/settings", { cache: "no-store" }).then(readJson),
     fetch("/api/health").then(readJson),
   ]);
   mergeSettings(settings);
@@ -3794,7 +3794,7 @@ function setBoardStatus(text) {
 
 function renderBoardSettings() {
   if (!boardAllowUnverifiedEl) return;
-  boardAllowUnverifiedEl.checked = state.settings.board_allow_unverified === true;
+  boardAllowUnverifiedEl.checked = state.settings.board_allow_unverified !== false;
 }
 
 function syncBoardCancelButton() {

@@ -118,6 +118,96 @@ def _unsupported_chain_error(value: object) -> bool:
     return "gmgn:unsupported_chain" in str(value or "").lower()
 
 
+async def _scan_kline_peak_incremental(
+    index: Any,
+    persist: Any,
+    *,
+    address: str,
+    chain: str,
+    first_at: int,
+    until: int,
+) -> dict[str, Any]:
+    """首次查发现后全段，之后只补上次水位附近的新区间并合并峰值。"""
+    method = getattr(index, "kline_mcap_peak", None)
+    if not callable(method):
+        return {}
+    first = int(first_at or 0)
+    if first <= 0:
+        return {}
+    checkpoint: dict[str, Any] = {}
+    reader = getattr(persist, "board_kline_checkpoint", None)
+    if callable(reader):
+        try:
+            loaded = await asyncio.to_thread(
+                reader, address, chain=chain
+            )
+            checkpoint = loaded if isinstance(loaded, dict) else {}
+        except Exception:  # noqa: BLE001 - 水位损坏时退回完整回查
+            checkpoint = {}
+    same_first = int(checkpoint.get("firstAt") or 0) == first
+    checked_until = (
+        int(checkpoint.get("checkedUntil") or 0) if same_first else 0
+    )
+    old_peak = float(checkpoint.get("peakMcap") or 0) if same_first else 0.0
+    old_peak_at = int(checkpoint.get("peakAt") or 0) if same_first else 0
+    query_since = (
+        max(first, checked_until - _BOARD_KLINE_INCREMENTAL_OVERLAP)
+        if checked_until > 0 and old_peak > 0
+        else first
+    )
+    result = await method(
+        address,
+        chain,
+        since=query_since,
+        until=until,
+    )
+    if not isinstance(result, dict):
+        result = {}
+    new_peak = _number(result.get("mcap"))
+    if new_peak <= 0:
+        # 空结果可能是新窗口没有成交，也可能是上游暂时失败。不能盲目把
+        # 水位推进到 until；已有峰值仍可安全复用。
+        if old_peak > 0:
+            return {
+                "mcap": old_peak,
+                "at": old_peak_at,
+                "source": "kline-checkpoint",
+                "incremental": True,
+            }
+        return {}
+    new_at = int(result.get("at") or until)
+    if old_peak > 0 and old_peak >= new_peak:
+        peak_mcap = old_peak
+        peak_at = old_peak_at
+    else:
+        peak_mcap = new_peak
+        peak_at = new_at
+    writer = getattr(persist, "record_board_kline_checkpoint", None)
+    if callable(writer):
+        try:
+            await asyncio.to_thread(
+                writer,
+                address,
+                chain=chain,
+                first_at=first,
+                peak_mcap=peak_mcap,
+                peak_at=peak_at,
+                checked_until=until,
+            )
+        except Exception:  # noqa: BLE001 - 水位落盘失败只影响下次增量
+            pass
+    return {
+        "mcap": peak_mcap,
+        "at": peak_at,
+        "source": str(result.get("source") or "incremental-kline"),
+        "incremental": checked_until > 0,
+        # 合并值用于历史峰值；fresh 值用于刷新“当前窗口内的高点”，
+        # 即使新高峰低于历史旧高，也不能丢掉这次真实出现的新高。
+        "freshMcap": new_peak,
+        "freshAt": new_at,
+    }
+
+
 _LISTEN_HOST = "127.0.0.1"
 _LISTEN_PORT = 8765
 _PAGE_SIZE = 30
@@ -143,6 +233,7 @@ _BOARD_REPAIR_IDLE_MIN_SECONDS = 15
 _BOARD_REPAIR_IDLE_MAX_SECONDS = 60
 _BOARD_BASE_TIME_BUDGET = 8.0
 _BOARD_KLINE_TIME_BUDGET = 8.0
+_BOARD_KLINE_INCREMENTAL_OVERLAP = 90
 _BOARD_PRIORITY_POLL_SECONDS = 0.2
 _BOARD_PRIORITY_QUIET_SECONDS = 1.0
 # 一次补全任务里，每个缺失目标只尝试一次；失败后立即释放队列位置。
@@ -301,7 +392,7 @@ def leaderboard_signature(settings: dict[str, Any]) -> str:
             "group_users": settings.get("group_users") or {},
             "telegram_chats": settings.get("telegram_chats") or [],
             "board_allow_unverified": bool(
-                settings.get("board_allow_unverified", False)
+                settings.get("board_allow_unverified", True)
             ),
         },
         sort_keys=True,
@@ -423,6 +514,7 @@ async def build_leaderboard(
     diagnostics: dict[str, Any] | None = None,
     repair_plan: dict[str, Any] | None = None,
     progress: dict[str, Any] | None = None,
+    allow_remote: bool = True,
 ) -> list[dict[str, Any]]:
     """「谁最早喊到、喊得多准 / 讨论得多热」：峰值、实时、金狗、小市值
     都要求近 12 小时至少 2 次提及；讨论榜保持至少 2 群、至少 5 次，
@@ -446,6 +538,8 @@ async def build_leaderboard(
     真正查行情和安全的范围是近 12 小时可见提及里的全部去重 CA；先全量扫描，
     再按各榜规则排名，不会凑满 15 条就提前停止。
     同一个合约可能同时出现在多个榜里，首次和基准相同。
+    allow_remote=False 时只复用本轮已写入的行情、安全、基准和本地峰值，
+    供后台补全结束后的榜单应用使用，不再重复扫上游。
     """
     report = diagnostics if diagnostics is not None else {}
     repair = repair_plan if repair_plan is not None else {}
@@ -502,7 +596,7 @@ async def build_leaderboard(
         wait_seconds: int = 0,
         wait_until: float = 0.0,
     ) -> None:
-        if progress is None:
+        if progress is None or not allow_remote:
             return
         total = len(candidate_total_keys)
         progress.update(
@@ -579,7 +673,7 @@ async def build_leaderboard(
         ]
 
     settings = settings or {}
-    allow_unverified = bool(settings.get("board_allow_unverified", False))
+    allow_unverified = bool(settings.get("board_allow_unverified", True))
     blocked_cas = {
         call_key(str(item)) for item in (settings.get("blocked_cas") or [])
     }
@@ -594,7 +688,6 @@ async def build_leaderboard(
     base_semaphore = asyncio.Semaphore(4)
     kline_semaphore = asyncio.Semaphore(4)
     base_deadline = time.monotonic() + _BOARD_BASE_TIME_BUDGET
-    kline_deadline = time.monotonic() + _BOARD_KLINE_TIME_BUDGET
 
     async def with_final_base(item: dict[str, Any]) -> dict[str, Any]:
         nonlocal base_gmgn_left, base_gmgn_used
@@ -630,44 +723,56 @@ async def build_leaderboard(
                 "circulatingSupply": item.get("circulatingSupply", 0),
                 "kind": "token",
             }
-            async with base_semaphore:
-                remaining = base_deadline - time.monotonic()
-                if remaining <= 0:
-                    time_budget_exhausted = True
-                    base = {
-                        "status": "pending",
-                        "retryError": "time_budget",
-                    }
-                else:
-                    allow_base_gmgn = False
-                    force_base_retry = False
-                    if fresh and base_retry_left > 0:
-                        base_retry_left -= 1
-                        base_retry_used += 1
-                        force_base_retry = True
-                    if force_base_retry and base_gmgn_left > 0:
-                        base_gmgn_left -= 1
-                        base_gmgn_used += 1
-                        allow_base_gmgn = True
-                    try:
-                        async with asyncio.timeout(remaining):
-                            base = await resolve_contract_base(
-                                index,
-                                persist,
-                                token,
-                                snapshot,
-                                force_retry=force_base_retry,
-                                allow_remote=not fresh or force_base_retry,
-                                allow_gmgn=allow_base_gmgn,
-                            )
-                    except TimeoutError:
-                        # 首发基准是增强项，不能因为它没有结果就把整榜卡在
-                        # 一次远程序列里。先用本地已有数据出榜，下一轮再补。
+            if not allow_remote:
+                # 补全结果已经写进本地缓存；应用榜单时只允许读这些缓存。
+                base = await resolve_contract_base(
+                    index,
+                    persist,
+                    token,
+                    snapshot,
+                    force_retry=False,
+                    allow_remote=False,
+                    allow_gmgn=False,
+                )
+            else:
+                async with base_semaphore:
+                    remaining = base_deadline - time.monotonic()
+                    if remaining <= 0:
                         time_budget_exhausted = True
                         base = {
                             "status": "pending",
                             "retryError": "time_budget",
                         }
+                    else:
+                        allow_base_gmgn = False
+                        force_base_retry = False
+                        if fresh and base_retry_left > 0:
+                            base_retry_left -= 1
+                            base_retry_used += 1
+                            force_base_retry = True
+                        if force_base_retry and base_gmgn_left > 0:
+                            base_gmgn_left -= 1
+                            base_gmgn_used += 1
+                            allow_base_gmgn = True
+                        try:
+                            async with asyncio.timeout(remaining):
+                                base = await resolve_contract_base(
+                                    index,
+                                    persist,
+                                    token,
+                                    snapshot,
+                                    force_retry=force_base_retry,
+                                    allow_remote=not fresh or force_base_retry,
+                                    allow_gmgn=allow_base_gmgn,
+                                )
+                        except TimeoutError:
+                            # 首发基准是增强项，不能因为它没有结果就把整榜卡在
+                            # 一次远程序列里。先用本地已有数据出榜，下一轮再补。
+                            time_budget_exhausted = True
+                            base = {
+                                "status": "pending",
+                                "retryError": "time_budget",
+                            }
             resolved_bases[key] = base
         if _number(base.get("baseMcap")) <= 0:
             # 首发卡片没有缓存到价格时就是未知。不能把候选聚合里后来
@@ -1069,7 +1174,7 @@ async def build_leaderboard(
             return
         prime = getattr(index, "prime_quick", None)
         primed: dict[str, dict[str, Any]] = {}
-        if callable(prime):
+        if allow_remote and callable(prime):
             try:
                 primed = await prime(
                     [(item["address"], item["chain"]) for item in fresh_items],
@@ -1080,6 +1185,25 @@ async def build_leaderboard(
 
         async def load_stats(item: dict[str, Any]) -> dict[str, Any]:
             key = token_key(item["address"], item["chain"])
+            if not allow_remote:
+                reader = getattr(index, "cached_quick", None)
+                if callable(reader):
+                    cached_stat = reader(item["address"], item["chain"])
+                    if (
+                        isinstance(cached_stat, dict)
+                        and _number(cached_stat.get("mcap")) > 0
+                    ):
+                        return cached_stat
+                return {
+                    "price": _number(item.get("basePrice")),
+                    "mcap": _number(item.get("lastMcap")),
+                    "liquidity": _number(item.get("liquidity")),
+                    "symbol": str(item.get("symbol") or ""),
+                    "name": str(item.get("name") or ""),
+                    "launchAt": int(item.get("launchAt") or 0),
+                    "launchSource": str(item.get("launchSource") or ""),
+                    "source": "local-cache",
+                }
             if key in primed:
                 return primed[key]
             if callable(prime):
@@ -1163,7 +1287,7 @@ async def build_leaderboard(
             <= 0
         ]
         kline_now = getattr(index, "kline_mcap_now", None)
-        if missing and callable(kline_now):
+        if allow_remote and missing and callable(kline_now):
             async def load_current(item: dict[str, Any]) -> dict[str, Any]:
                 async with kline_semaphore:
                     return await kline_now(item["address"], item["chain"])
@@ -1201,6 +1325,18 @@ async def build_leaderboard(
                     "status": "liquidity",
                     "checkedAt": int(time.time()),
                 }
+            cached_lookup = getattr(index, "cached_security_verdict", None)
+            cached_verdict: dict[str, Any] | None = None
+            cached_known = False
+            if callable(cached_lookup):
+                cached_verdict = cached_lookup(item["address"], item["chain"])
+                cached_known = cached_verdict is not None and (
+                    str(cached_verdict.get("honeypot") or "") in {"yes", "no"}
+                    or str(cached_verdict.get("status") or "") in {"safe", "danger"}
+                )
+                # 补全刚写入的明确结论优先于旧卡片上的 unknown。
+                if cached_known:
+                    return cached_verdict
             card_ttl = (
                 _BOARD_SECURITY_CHECK_TTL
                 if card_honeypot in {"yes", "no"} or card_status in {"safe", "danger"}
@@ -1256,15 +1392,10 @@ async def build_leaderboard(
             # security 权重。行情失败往往恰好发生在限频边缘，这一步能直接减半。
             if _number(stat.get("mcap")) <= 0:
                 return {"honeypot": "", "sellTax": 0.0}
-            cached_lookup = getattr(index, "cached_security_verdict", None)
-            if callable(cached_lookup):
-                cached_verdict = cached_lookup(item["address"], item["chain"])
-                cached_known = cached_verdict is not None and (
-                    str(cached_verdict.get("honeypot") or "") in {"yes", "no"}
-                    or str(cached_verdict.get("status") or "") in {"safe", "danger"}
-                )
-                if cached_verdict is not None and (cached_known or not fresh):
-                    return cached_verdict
+            if cached_verdict is not None and (not fresh or not allow_remote):
+                return cached_verdict
+            if not allow_remote:
+                return {"honeypot": "", "sellTax": 0.0}
             if not spend_gmgn_budget():
                 return {"honeypot": "", "sellTax": 0.0}
             try:
@@ -1298,7 +1429,7 @@ async def build_leaderboard(
             ):
                 security_unknown_keys.add(key)
             mcap = _number(stat_by[key].get("mcap"))
-            if mcap > 0:
+            if allow_remote and mcap > 0:
                 await asyncio.to_thread(
                     persist.observe_board_mcap,
                     item["address"],
@@ -1308,16 +1439,48 @@ async def build_leaderboard(
                     at=stamp,
                 )
 
+    def kline_candidate_relevant(item: dict[str, Any]) -> bool:
+        """只给低门槛检查后仍可能进入峰值/实时/金狗榜的候选补 K 线。"""
+        if int(item.get("mentions") or 0) < board_min_mentions:
+            return False
+        key = token_key(item["address"], item["chain"])
+        stat = stat_by.get(key) or {}
+        hp = hp_by.get(key) or {}
+        now = int(time.time())
+        launch_at = int(stat.get("launchAt") or item.get("launchAt") or 0)
+        if (
+            launch_at <= 0
+            or launch_at < now - max_launch_age_hours * 3600
+            or launch_at > now + 5 * 60
+        ):
+            return False
+        sell_tax = max(
+            _number(hp.get("sellTax")),
+            _number(item.get("sellTax")),
+        )
+        if hp.get("honeypot") == "yes" or sell_tax >= 50:
+            return False
+        chain = str(item.get("chain") or "").lower()
+        liquidity = _number(stat.get("liquidity"))
+        if chain in {"sol", "solana"}:
+            return liquidity >= 500
+        if 0 < liquidity < 500:
+            return False
+        return bool(allow_unverified or hp.get("honeypot") == "no")
+
     async def inspect_klines(items: list[dict[str, Any]]) -> None:
         nonlocal kline_time_budget_exhausted
-        kline_method = getattr(index, "kline_mcap_peak", None)
+        kline_deadline = time.monotonic() + _BOARD_KLINE_TIME_BUDGET
         fresh_items = [
             item
             for item in items
             if token_key(item["address"], item["chain"]) not in kline_checked
             and kline_supported(str(item.get("chain") or ""))
+            and kline_candidate_relevant(item)
         ]
-        if not fresh_items or kline_method is None:
+        if not fresh_items or not callable(
+            getattr(index, "kline_mcap_peak", None)
+        ):
             return
         stamp = int(time.time())
 
@@ -1327,12 +1490,14 @@ async def build_leaderboard(
                 raise TimeoutError
             async with asyncio.timeout(remaining):
                 async with kline_semaphore:
-                    return await kline_method(
-                        item["address"],
-                        item["chain"],
+                    return await _scan_kline_peak_incremental(
+                        index,
+                        persist,
+                        address=item["address"],
+                        chain=item["chain"],
                         # 老币是否“刷新旧高”必须和完整保留期比较。只查近
                         # 12 小时会把窗口前的历史高点误当成不存在。
-                        since=int(item["firstAt"] or 0),
+                        first_at=int(item["firstAt"] or 0),
                         until=stamp,
                     )
 
@@ -1363,6 +1528,16 @@ async def build_leaderboard(
                 window_seconds=peak_hours * 3600,
                 at=int(result.get("at") or stamp),
             )
+            fresh_mcap = _number(result.get("freshMcap"))
+            if fresh_mcap > 0:
+                await asyncio.to_thread(
+                    persist.observe_board_mcap,
+                    item["address"],
+                    fresh_mcap,
+                    chain=item["chain"],
+                    window_seconds=peak_hours * 3600,
+                    at=int(result.get("freshAt") or stamp),
+                )
 
     def reject(reason: str) -> None:
         rejection_reasons[reason] = rejection_reasons.get(reason, 0) + 1
@@ -1512,43 +1687,44 @@ async def build_leaderboard(
             "sellTax": sell_tax,
         }
 
-    # 先扫描近 12 小时提到过的全部去重 CA（行情、安全、K 线补峰），
-    # 缓存均按链 + 地址复用；扫描完成后再按各榜门槛筛选和截取前 15。
-    kline_deadline = time.monotonic() + _BOARD_KLINE_TIME_BUDGET
+    # 先扫描近 12 小时提到过的全部去重 CA（行情加安全）；K 线按批只给
+    # 通过低门槛检查的候选增量补峰，随后再按各榜规则筛选前 15。
     publish_scan_progress(0)
     for offset in range(0, len(all_candidates), _BOARD_SCAN_BATCH_SIZE):
         batch = all_candidates[offset : offset + _BOARD_SCAN_BATCH_SIZE]
-        cooling = getattr(index, "cooling", None)
-        cooldown = int(cooling()) if callable(cooling) else 0
-        budget_hit = bool(
-            gmgn_budget_denied
-            or time.monotonic() >= gmgn_deadline
-        )
-        if cooldown > 0 or (offset > 0 and budget_hit):
-            delay = (
-                float(cooldown + 1)
-                if cooldown > 0
-                else _BOARD_GMGN_RESUME_WAIT
+        if allow_remote:
+            cooling = getattr(index, "cooling", None)
+            cooldown = int(cooling()) if callable(cooling) else 0
+            budget_hit = bool(
+                gmgn_budget_denied
+                or time.monotonic() >= gmgn_deadline
             )
-            publish_scan_progress(
-                len(inspected),
-                wait_seconds=max(1, int(delay + 0.999)),
-                wait_until=time.time() + delay,
-            )
-            logger.info(
-                "排行榜全量扫描等待 {:.1f} 秒后继续：已查 {}/{}",
-                delay,
-                len(inspected),
-                len(all_candidates),
-            )
-            await asyncio.sleep(delay)
-        # 每个候选批次都有独立的短预算；达到上限只等待，不把剩余批次判失败。
-        gmgn_budget_left = _BOARD_GMGN_BUDGET
-        gmgn_deadline = time.monotonic() + _BOARD_GMGN_TIME_BUDGET
-        gmgn_budget_denied = False
-        gmgn_budget_reason = ""
+            if cooldown > 0 or (offset > 0 and budget_hit):
+                delay = (
+                    float(cooldown + 1)
+                    if cooldown > 0
+                    else _BOARD_GMGN_RESUME_WAIT
+                )
+                publish_scan_progress(
+                    len(inspected),
+                    wait_seconds=max(1, int(delay + 0.999)),
+                    wait_until=time.time() + delay,
+                )
+                logger.info(
+                    "排行榜全量扫描等待 {:.1f} 秒后继续：已查 {}/{}",
+                    delay,
+                    len(inspected),
+                    len(all_candidates),
+                )
+                await asyncio.sleep(delay)
+            # 每个候选批次都有独立的短预算；达到上限只等待，不把剩余批次判失败。
+            gmgn_budget_left = _BOARD_GMGN_BUDGET
+            gmgn_deadline = time.monotonic() + _BOARD_GMGN_TIME_BUDGET
+            gmgn_budget_denied = False
+            gmgn_budget_reason = ""
         await inspect(batch)
-        await inspect_klines(batch)
+        if allow_remote:
+            await inspect_klines(batch)
         publish_scan_progress(len(inspected))
     touch_cache = getattr(persist, "board_candidate_cache_touch", None)
     if callable(touch_cache):
@@ -1902,13 +2078,15 @@ async def repair_leaderboard_data(
                 )
             except Exception:  # noqa: BLE001 - 失败项留到下一轮继续
                 verdict = {}
+            # checkedAt 只表示“查过一次”，不表示查出了结论。unknown 也是
+            # 带 checkedAt 的结果，不能据此把目标标成补全成功。
             known = str((verdict or {}).get("honeypot") or "") in {
                 "yes",
                 "no",
             } or str((verdict or {}).get("status") or "") in {
                 "safe",
                 "danger",
-            } or int(_number((verdict or {}).get("checkedAt"))) > 0
+            }
             if known:
                 return True, "", ""
             return (
@@ -1918,14 +2096,15 @@ async def repair_leaderboard_data(
             )
         snapshot = target.get("snapshot") or {}
         if category == "kline":
-            method = getattr(index, "kline_mcap_peak", None)
-            if not callable(method):
+            if not callable(getattr(index, "kline_mcap_peak", None)):
                 return False, "kline_unavailable", "provider_unavailable"
             try:
-                result = await method(
-                    str(snapshot.get("address") or ""),
-                    str(snapshot.get("chain") or ""),
-                    since=int(snapshot.get("firstAt") or 0),
+                result = await _scan_kline_peak_incremental(
+                    index,
+                    persist,
+                    address=str(snapshot.get("address") or ""),
+                    chain=str(snapshot.get("chain") or ""),
+                    first_at=int(snapshot.get("firstAt") or 0),
                     until=int(time.time()),
                 )
             except Exception as exc:  # noqa: BLE001 - 网络失败留待下一轮
@@ -1943,6 +2122,20 @@ async def repair_leaderboard_data(
                     window_seconds=int(snapshot.get("windowSeconds") or 3600),
                     at=int((result or {}).get("at") or time.time()),
                 )
+                fresh_mcap = _number((result or {}).get("freshMcap"))
+                if fresh_mcap > 0:
+                    await asyncio.to_thread(
+                        writer,
+                        str(snapshot.get("address") or ""),
+                        fresh_mcap,
+                        chain=str(snapshot.get("chain") or ""),
+                        window_seconds=int(
+                            snapshot.get("windowSeconds") or 3600
+                        ),
+                        at=int(
+                            (result or {}).get("freshAt") or time.time()
+                        ),
+                    )
             return True, "", ""
         token = target.get("token") or {}
         try:
@@ -2888,6 +3081,7 @@ def create_app() -> FastAPI:
         replace_on_incomplete: bool = False,
         fresh_override: bool | None = None,
         progress: dict[str, Any] | None = None,
+        allow_remote: bool = True,
     ) -> dict[str, Any]:
         """在榜单锁内完成一次构建，并把结果写回内存缓存。"""
         build_diagnostics = diagnostics if diagnostics is not None else {}
@@ -2905,6 +3099,7 @@ def create_app() -> FastAPI:
                 diagnostics=build_diagnostics,
                 repair_plan=repair_plan,
                 progress=progress,
+                allow_remote=allow_remote,
             )
             limited_after = token_index.cooling()
             current_signature = leaderboard_signature(store.get())
@@ -2993,7 +3188,7 @@ def create_app() -> FastAPI:
         *,
         interrupted: bool = False,
     ) -> None:
-        """补全停止后立即重建并应用榜单，不再等用户下一次刷新。"""
+        """补全停止后只用本地缓存重新筛选并应用榜单，不再请求上游。"""
         board_refresh_progress.update(
             {
                 "active": True,
@@ -3007,16 +3202,24 @@ def create_app() -> FastAPI:
             }
         )
         diagnostics: dict[str, Any] = {}
+        logger.info("排行榜补全结果开始本地应用")
         snapshot = await build_board_snapshot(
             settings=settings,
             signature=signature,
             refresh=True,
             diagnostics=diagnostics,
             replace_on_incomplete=True,
-            # 补全刚结束，直接复用缓存重建；避免对已明确失败的目标立刻重复请求。
+            # 补全刚结束，严格只读已落下的缓存重新筛选；行情、安全和
+            # 峰值都不能因为重建榜单再发一轮远程请求。
             fresh_override=False,
+            allow_remote=False,
         )
         applied = not snapshot.get("_signatureChanged")
+        logger.info(
+            "排行榜补全结果本地应用{}：{} 条",
+            "完成" if applied else "取消",
+            len(snapshot.get("rows") or []),
+        )
         board_refresh_progress.update(
             {
                 "active": False,
@@ -3642,8 +3845,11 @@ def create_app() -> FastAPI:
         }
 
     @app.get("/api/settings")
-    def get_settings() -> dict[str, Any]:
-        return public_settings(store.get())
+    def get_settings() -> JSONResponse:
+        return JSONResponse(
+            public_settings(store.get()),
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.put("/api/settings")
     async def put_settings(request: Request) -> dict[str, Any]:

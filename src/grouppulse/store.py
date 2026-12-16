@@ -195,6 +195,20 @@ class CardStore:
             )
             """
         )
+        # 峰值 K 线已经检查到哪里。首次查完整发现后区间；以后只补
+        # checked_until 附近的短区间，再与已有峰值取大，避免每轮重放全历史。
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS board_kline_checkpoints (
+                token_key TEXT PRIMARY KEY,
+                first_at INTEGER NOT NULL DEFAULT 0,
+                peak_mcap REAL NOT NULL DEFAULT 0,
+                peak_at INTEGER NOT NULL DEFAULT 0,
+                checked_until INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
         # 发现时没行情时，用 K 线补出的基准。和聊天正文分开保存，免得普通消息
         # 过 12 小时被清掉后，每次刷新卡片都重新回补一遍。
         self._conn.execute(
@@ -613,6 +627,84 @@ class CardStore:
             "lifetimeAt": int(lifetime_at or 0),
             "recentMcap": float(recent_mcap or 0),
             "recentAt": int(recent_at or 0),
+        }
+
+    def board_kline_checkpoint(
+        self, address: str, *, chain: str = ""
+    ) -> dict[str, int | float]:
+        """读取该合约已完成的 K 线峰值检查水位。"""
+        key = token_key(address, chain)
+        if not key:
+            return {}
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT first_at, peak_mcap, peak_at, checked_until, updated_at "
+                "FROM board_kline_checkpoints WHERE token_key = ?",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return {}
+        return {
+            "firstAt": int(row[0] or 0),
+            "peakMcap": float(row[1] or 0),
+            "peakAt": int(row[2] or 0),
+            "checkedUntil": int(row[3] or 0),
+            "updatedAt": int(row[4] or 0),
+        }
+
+    def record_board_kline_checkpoint(
+        self,
+        address: str,
+        *,
+        chain: str = "",
+        first_at: int,
+        peak_mcap: float,
+        peak_at: int,
+        checked_until: int,
+    ) -> dict[str, int | float]:
+        """保存增量检查结果；首见时间提前时不能沿用旧水位。"""
+        key = token_key(address, chain)
+        first = int(first_at or 0)
+        if not key or first <= 0:
+            return {}
+        stamp = int(time.time())
+        value = float(peak_mcap or 0)
+        value_at = int(peak_at or 0)
+        checked = int(checked_until or 0)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT first_at, peak_mcap, peak_at, checked_until "
+                "FROM board_kline_checkpoints WHERE token_key = ?",
+                (key,),
+            ).fetchone()
+            if row is not None and int(row[0] or 0) == first:
+                if value < float(row[1] or 0):
+                    value = float(row[1] or 0)
+                    value_at = int(row[2] or 0)
+                checked = max(checked, int(row[3] or 0))
+            self._conn.execute(
+                """
+                INSERT INTO board_kline_checkpoints(
+                    token_key, first_at, peak_mcap, peak_at,
+                    checked_until, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(token_key) DO UPDATE SET
+                    first_at=excluded.first_at,
+                    peak_mcap=excluded.peak_mcap,
+                    peak_at=excluded.peak_at,
+                    checked_until=excluded.checked_until,
+                    updated_at=excluded.updated_at
+                """,
+                (key, first, value, value_at, checked, stamp),
+            )
+            self._conn.commit()
+        return {
+            "firstAt": first,
+            "peakMcap": value,
+            "peakAt": value_at,
+            "checkedUntil": checked,
+            "updatedAt": stamp,
         }
 
     def contract_base(
@@ -1638,6 +1730,7 @@ class CardStore:
             self._conn.execute("DELETE FROM board_candidate_cache")
             self._conn.execute("DELETE FROM board_candidate_cache_meta")
             self._conn.execute("DELETE FROM board_query_rejections")
+            self._conn.execute("DELETE FROM board_kline_checkpoints")
             self._conn.execute("DELETE FROM translations")
             self._conn.commit()
 
@@ -2007,6 +2100,10 @@ class CardStore:
             )
             self._conn.execute(
                 "DELETE FROM board_quote_peaks WHERE lifetime_at < ?",
+                (ca_cutoff,),
+            )
+            self._conn.execute(
+                "DELETE FROM board_kline_checkpoints WHERE updated_at < ?",
                 (ca_cutoff,),
             )
             self._conn.execute(

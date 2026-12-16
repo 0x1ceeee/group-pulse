@@ -591,8 +591,20 @@ def test_settings_round_trip(tmp_path: Path) -> None:
     assert muted["blocked_users"] == ["wxid_spam"]
     users = store.replace({"group_users": {"12345678@chatroom": ["wxid_alpha"]}})
     assert users["group_users"] == {"12345678@chatroom": ["wxid_alpha"]}
-    unverified = store.replace({"board_allow_unverified": True})
-    assert unverified["board_allow_unverified"] is True
+    assert normalize_settings({})["board_allow_unverified"] is True
+    # 旧版保存下来的 false 属于旧默认值，迁移一次；带新版版本号的 false
+    # 才是用户显式关闭，必须保留。
+    assert normalize_settings({"board_allow_unverified": False})[
+        "board_allow_unverified"
+    ] is True
+    assert normalize_settings(
+        {"board_allow_unverified": False, "settings_revision": 3}
+    )["board_allow_unverified"] is False
+    strict = store.replace({"board_allow_unverified": False})
+    assert strict["board_allow_unverified"] is False
+    assert SettingsStore(tmp_path / "settings.json").get()[
+        "board_allow_unverified"
+    ] is False
     with pytest.raises(ValueError):
         normalize_settings({"board_allow_unverified": "yes"})
     colored = store.replace(

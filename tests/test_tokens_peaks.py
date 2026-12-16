@@ -1795,7 +1795,7 @@ def test_board_dex_prime_does_not_switch_normal_card_away_from_gmgn(
 def test_security_verdict_backs_off_unknown_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """安全接口失败仍不能当安全，但下一轮要暂时停手。"""
+    """unknown 有短缓存；补全显式刷新未知结论时必须真正重查。"""
 
     from grouppulse import tokens as tokens_mod
 
@@ -1807,15 +1807,80 @@ def test_security_verdict_backs_off_unknown_result(
 
     async def unknown(*args: str) -> dict:
         calls["n"] += 1
+        return {"is_honeypot": None, "sell_tax": "0"}
+
+    async def no_goplus(address: str, chain: str) -> dict:
         return {}
 
     monkeypatch.setattr(index, "_cli_ready_check", ready)
     monkeypatch.setattr(index, "_cli_call", unknown)
+    monkeypatch.setattr(index, "_goplus_security", no_goplus)
 
     address = "0x" + "cd" * 20
     assert asyncio.run(index.security_verdict(address, "bsc"))["honeypot"] == ""
     assert asyncio.run(index.security_verdict(address, "bsc")).get("honeypot", "") == ""
     assert calls["n"] == 1
+    refreshed = asyncio.run(
+        index.security_verdict(address, "bsc", refresh_unknown=True)
+    )
+    assert refreshed["honeypot"] == ""
+    assert calls["n"] == 2
+
+
+def test_security_verdict_uses_goplus_when_gmgn_returns_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GMGN 返回 null 时用 GoPlus 的明确 0/1 结论补位。"""
+
+    from grouppulse import tokens as tokens_mod
+
+    index = tokens_mod.TokenIndex(lambda: "")
+
+    async def ready() -> bool:
+        return True
+
+    async def unknown(*args: str) -> dict:
+        return {"is_honeypot": None, "honeypot": -1, "sell_tax": "0"}
+
+    async def goplus(address: str, chain: str) -> dict:
+        return {
+            "honeypot": "no",
+            "sellTax": 0.0,
+            "status": "safe",
+            "source": "goplus",
+        }
+
+    monkeypatch.setattr(index, "_cli_ready_check", ready)
+    monkeypatch.setattr(index, "_cli_call", unknown)
+    monkeypatch.setattr(index, "_goplus_security", goplus)
+
+    verdict = asyncio.run(
+        index.security_verdict("0x" + "ce" * 20, "base")
+    )
+    assert verdict["honeypot"] == "no"
+    assert verdict["source"] == "goplus"
+    assert verdict["checkedAt"] > 0
+
+
+def test_goplus_security_verdict_requires_explicit_zero_or_one() -> None:
+    from grouppulse.tokens import _goplus_security_verdict
+
+    address = "0x" + "cf" * 20
+    payload = {
+        "code": 1,
+        "result": {
+            address: {
+                "is_honeypot": "0",
+                "cannot_sell_all": "0",
+                "sell_tax": "0",
+            }
+        },
+    }
+    verdict = _goplus_security_verdict(payload, address)
+    assert verdict["honeypot"] == "no"
+    assert verdict["sellTax"] == 0.0
+    payload["result"][address]["is_honeypot"] = ""
+    assert _goplus_security_verdict(payload, address) == {}
 
 
 def test_kline_now_does_not_refresh_stale_cache_on_failure(

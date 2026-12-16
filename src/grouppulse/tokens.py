@@ -833,6 +833,47 @@ def _security_verdict(security: dict[str, Any] | None) -> dict[str, Any]:
     return verdict
 
 
+def _goplus_security_verdict(
+    payload: object, address: str
+) -> dict[str, Any]:
+    """把 GoPlus 的 0/1 字符串结论规范成内部 honeypot 口径。
+
+    只有 GoPlus 明确给出 0（否）或 1（是）时才返回结果；接口失败、缺字段或
+    合约不在返回中仍保持未知，不能因为字段是空字符串就当成安全。
+    """
+    if not isinstance(payload, dict) or payload.get("code") not in (1, "1"):
+        return {}
+    result = payload.get("result")
+    if not isinstance(result, dict):
+        return {}
+    wanted = str(address or "").strip().lower()
+    row = None
+    for key, value in result.items():
+        if str(key).lower() == wanted and isinstance(value, dict):
+            row = value
+            break
+    if row is None:
+        return {}
+    honeypot = _yesno(row.get("is_honeypot"))
+    cannot_sell = _yesno(row.get("cannot_sell_all"))
+    if cannot_sell == "yes":
+        honeypot = "yes"
+    if honeypot not in {"yes", "no"}:
+        return {}
+    try:
+        tax = float(row.get("sell_tax") or 0)
+    except (TypeError, ValueError):
+        tax = 0.0
+    if 0 < tax <= 1:
+        tax *= 100
+    return {
+        "honeypot": honeypot,
+        "sellTax": round(tax, 2),
+        "status": _security_status(honeypot),
+        "source": "goplus",
+    }
+
+
 def _unix_seconds(value: Any) -> int:
     number = _num(value)
     if number >= 1_000_000_000_000:
@@ -1029,6 +1070,19 @@ _HONEYPOT_MAX = 5000
 # “未确认”本身也是有效结果：保留短缓存，避免每次刷新都把同一批币重查一遍。
 _SECURITY_UNKNOWN_TTL = 15 * 60.0
 _SECURITY_SAVE_INTERVAL = 5.0
+# GMGN 对部分 EVM 币会返回 honeypot=-1/null。GoPlus 作为明确结论的
+# 备用源补位；并发限制得低一点，避免一次补几十条未知结果时触发限流。
+_SECURITY_FALLBACK_LIMIT = 4
+_GOPLUS_CHAIN_IDS = {
+    "eth": "1",
+    "bsc": "56",
+    "polygon": "137",
+    "base": "8453",
+    "arb": "42161",
+    "op": "10",
+    "avax": "43114",
+    "xlayer": "196",
+}
 # DexScreener 在有些网络里整段不可达（DNS 被污染）。连续失败几次就先静默一段时间，
 # 否则每个合约都要白等一次超时，日志也会被同样的报错刷满。
 _DEX_FAIL_THRESHOLD = 3
@@ -1453,6 +1507,9 @@ class TokenIndex:
         # 总闸门只做公平限流。这里再用优先级会让大量卡片补全把 Dex/榜单
         # 一直挡在门外；真正的交互优先交给上面的 K 线闸门处理。
         self._market_slot = asyncio.Semaphore(_MARKET_REQUEST_LIMIT)
+        self._security_fallback_slot = asyncio.Semaphore(
+            _SECURITY_FALLBACK_LIMIT
+        )
         self._enrichment_tasks = EnrichmentTaskSupervisor()
         self._priority_active = 0
         self._gmgn_cooldown = 0.0
@@ -1836,6 +1893,14 @@ class TokenIndex:
         if time.time() - at > ttl:
             return None
         return dict(value)
+
+    def cached_quick(
+        self, address: str, chain: str
+    ) -> dict[str, Any] | None:
+        """读取排行榜轻行情缓存；允许过期，只供热榜纯本地重建使用。"""
+        key = f"{_norm_chain(chain)}:{call_key(address)}"
+        cached = self._quick.get(key)
+        return dict(cached[1]) if cached else None
 
     def _remember_security(
         self,
@@ -2649,7 +2714,9 @@ class TokenIndex:
                 if cached_known
                 else _SECURITY_UNKNOWN_TTL
             )
-            if now - cached[0] < ttl:
+            # 补全流程要的正是重查 unknown；旧实现收下了 refresh_unknown
+            # 参数却没有使用，导致 15 分钟内把旧的“不知道”原样返回。
+            if now - cached[0] < ttl and (cached_known or not refresh_unknown):
                 return {**cached[1], "checkedAt": int(cached[0])}
         retry_after = self._security_retry_after.get(key, 0.0)
         if retry_after > now:
@@ -2665,11 +2732,18 @@ class TokenIndex:
                 )
             else:
                 security = await self._gmgn_get("/v1/token/security", net, addr)
-            if not isinstance(security, dict):
+            verdict = _security_verdict(
+                security if isinstance(security, dict) else None
+            )
+            fallback: dict[str, Any] = {}
+            if str(verdict.get("honeypot") or "") not in {"yes", "no"}:
+                fallback = await self._goplus_security(addr, net)
+                if fallback:
+                    verdict = {**fallback, "checkedAt": int(time.time())}
+            if not isinstance(security, dict) and not fallback:
                 # 网络失败不是“已确认未知”；保留退避并继续按失败处理。
                 self._security_retry_after[key] = time.time() + 60.0
                 return {}
-            verdict = _security_verdict(security)
             checked = float(verdict.pop("checkedAt")) or time.time()
             self._honeypot_cache[key] = (checked, verdict)
             self._security_retry_after.pop(key, None)
@@ -2682,6 +2756,37 @@ class TokenIndex:
             load,
             cancel_on_abandon=cancel_on_abandon,
         )
+
+    async def _goplus_security(
+        self, address: str, chain: str
+    ) -> dict[str, Any]:
+        """GMGN 未给结论时向 GoPlus 要一次明确的貔貅判定。"""
+        chain_id = _GOPLUS_CHAIN_IDS.get(_norm_chain(chain))
+        if not chain_id or not address:
+            return {}
+        url = (
+            "https://api.gopluslabs.io/api/v1/token_security/"
+            f"{chain_id}"
+        )
+        try:
+            async with self._security_fallback_slot:
+                async with self._market_slot:
+                    response = await self._client().get(
+                        url,
+                        params={"contract_addresses": address},
+                        headers={"user-agent": "group-pulse/0.2"},
+                        timeout=5.0,
+                    )
+            response.raise_for_status()
+            payload = response.json()
+        except Exception as exc:  # noqa: BLE001 - 备用源失败仍保持未知
+            logger.info(
+                "GoPlus 安全查询失败 {}: {}",
+                address[:10],
+                type(exc).__name__,
+            )
+            return {}
+        return _goplus_security_verdict(payload, address)
 
     async def _gmgn_call(self, path: str, extra: dict[str, str]) -> dict[str, Any] | None:
         api_key = str(self._key_provider() or "").strip()
