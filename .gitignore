@@ -1,0 +1,37 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.pyc
+data/
+_run_*.py
+.DS_Store
+dist/
+output/
+
+# 本机协作说明：含沙箱、授权和本机路径细节，不随仓库发布
+AGENTS.md
+PROJECT_MAP.md
+
+# 账号凭据 / 数据库 / 日志（兜底，防止误放 data/ 之外）
+*.session
+*.session-journal
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.log
+.env
+.env.*
+*.pem
+*.key
+*.p12
+
+# 打包产物与编辑器
+*.zip
+Thumbs.db
+.idea/
+.vscode/

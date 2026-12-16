@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <title>群脉</title>
+    <link rel="icon" href="/assets/favicon.png" type="image/png" sizes="128x128" />
+    <link rel="apple-touch-icon" href="/assets/favicon.png" />
+    <link rel="stylesheet" href="/assets/app.css?v=0.8.19-audit1" />
+  </head>
+  <body>
+    <header class="top">
+      <div class="brand">
+        <img class="mark" src="/assets/favicon.png" width="38" height="38" alt="群脉" />
+        <div>
+          <strong>群脉</strong>
+          <p>本机只读 · 群消息实时卡片</p>
+        </div>
+      </div>
+      <div class="search-row">
+        <label class="search">
+          <input id="query" type="search" placeholder="搜正文或 CA；@名字 搜发言人，#群名 搜群/频道" title="普通搜索正文或 CA；@名字 只搜发言人；#群名或频道名 只搜该群/频道下的消息" />
+        </label>
+        <button id="ca-pin" type="button" class="ca-pin-btn" title="把搜索框里的合约地址查成一张行情卡">插入</button>
+      </div>
+      <div class="modebar">
+        <div class="mode" role="tablist">
+          <button type="button" data-mode="all" title="所有监控群的消息和 CA">全部消息</button>
+          <button type="button" data-mode="ca" title="显示任何人的 CA、重点关注用户的全部发言，以及命中高亮关键词的发言。群来源跟「全部消息来源」一致">只看 CA</button>
+          <button type="button" data-mode="star" title="显示星标用户和重点关注用户的全部发言（包括 CA）。群来源跟「全部消息来源」一致">只看星标</button>
+          <button type="button" data-mode="focusCa" title="只显示重点关注用户发出的 CA（不显示普通星标用户的 CA，也不显示普通发言）。群来源跟「全部消息来源」一致">重点 CA</button>
+        </div>
+        <button id="ui-toggle" type="button" class="ui-toggle">收起设置 ▲</button>
+      </div>
+      <div id="runtime" class="runtime">正在连接</div>
+      <nav class="author">
+        <a href="https://github.com/0x1ceeee/group-pulse" target="_blank" rel="noreferrer">GitHub</a>
+      </nav>
+    </header>
+
+    <details class="settings-group" data-group="conn">
+      <summary>连接与密钥（通路说明 / GMGN / 代理 / Telegram）</summary>
+      <div class="settings-group-body">
+
+    <section class="paths">
+      <div class="path on">
+        <div class="path-top">
+          <strong>本地页面</strong>
+        </div>
+        <p>点名字 / 群名可备注，点星星可标关注用户；群来源在下方「微信群聊选择管理」里勾。</p>
+      </div>
+    </section>
+
+    <section class="keybar">
+      <label>GMGN OpenAPI Key
+        <input id="gmgn-key" type="password" placeholder="gmgn_ 开头的 Key，用于代币头像和税率" autocomplete="off" />
+      </label>
+      <button id="save-key" type="button">保存 Key</button>
+      <span id="key-status" class="notice"></span>
+    </section>
+
+    <section class="keybar">
+      <label>代币查询代理（可选）
+        <input id="proxy-url" placeholder="http://127.0.0.1:7897；留空表示直连，例如 Clash 的混合端口" autocomplete="off" />
+      </label>
+      <button id="save-proxy" type="button">保存代理</button>
+      <span id="proxy-status" class="notice"></span>
+    </section>
+
+    <section class="keybar">
+      <label>Telegram api_id
+        <input id="tg-id" placeholder="纯数字，来自 my.telegram.org" autocomplete="off" />
+      </label>
+      <label>api_hash
+        <input id="tg-hash" type="password" placeholder="32 位十六进制；留空表示不修改" autocomplete="off" />
+      </label>
+      <button id="save-tg" type="button">保存 Telegram</button>
+      <span id="tg-status" class="notice"></span>
+    </section>
+
+      </div>
+    </details>
+
+    <div id="kw-dialog" class="dialog" hidden>
+      <div class="dialog-card kw-card">
+        <h3>高亮关键词</h3>
+        <p class="kw-hint">点按钮上的词就删掉；下面可以一次粘好几个，用换行或逗号分隔，按回车添加。</p>
+        <div id="kw-list" class="kw-list"></div>
+        <form id="kw-form" class="kw-form">
+          <input id="kw-input" placeholder="输入要高亮的词" autocomplete="off" />
+          <button type="submit">添加</button>
+        </form>
+        <div class="dialog-actions">
+          <button type="button" class="ghost" data-close>完成</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="dialog" class="dialog" hidden>
+      <div class="dialog-card">
+        <h3 id="dialog-title">备注</h3>
+        <input id="dialog-input" />
+        <div class="dialog-actions">
+          <button type="button" data-ok>确定</button>
+          <button type="button" class="ghost" data-cancel>取消</button>
+        </div>
+      </div>
+    </div>
+
+    <section class="tools">
+      <details class="settings-group" data-group="groups">
+        <summary>微信群聊选择管理（消息来源 / 群管理 / 样例 / 清空）</summary>
+        <div class="settings-group-body">
+          <p class="group-hint">这里的群选择同时用于「全部消息」和「只看 CA」。全选表示包括以后新加的监控群。展开群可看成员：监听全员或只听部分人，也可星标、屏蔽某人。监控群的消息仍会全盘入库，这里只决定显示谁。</p>
+          <div class="group-cols">
+            <details class="group-col feed-source" data-feed="all" open>
+              <summary>全部消息来源</summary>
+              <div class="group-list" id="groups-all"></div>
+            </details>
+          </div>
+          <div class="settings-subtitle">
+            <h3>群管理</h3>
+            <span>添加群、读取本机群、插入样例或清空本地列表</span>
+          </div>
+          <div class="tool-row">
+            <form id="add-form">
+              <input id="group-id" placeholder="群 ID，例如 12345678@chatroom" required />
+              <input id="group-name" placeholder="群备注，可选" />
+              <button type="submit">添加群</button>
+            </form>
+            <div class="actions">
+              <button id="load-groups" type="button">读取本机群</button>
+              <button id="demo" type="button">插入一条样例</button>
+              <button id="clear" type="button">清空本地列表</button>
+            </div>
+          </div>
+          <label class="search directory-search" hidden>
+            <input id="directory-query" type="search" placeholder="筛选本机群名称或 ID" />
+          </label>
+          <div id="directory" class="directory"></div>
+        </div>
+      </details>
+      <details class="settings-group" data-group="tg">
+        <summary>Telegram 群 / 频道（勾选要跟的群和频道）</summary>
+        <div class="settings-group-body">
+          <p class="group-hint">改完立刻生效（服务每 30 秒会自己接上，不用重启）。只读——不会发送、撤回或点任何东西。这里显示的是你账号里所有的群和频道。</p>
+          <label class="search tg-search">
+            <input id="tg-query" type="search" placeholder="筛选群/频道：名称或 id，粘贴 id 也行" />
+          </label>
+          <div class="group-list" id="tg-list"></div>
+          <div class="tg-actions">
+            <button id="tg-refresh" type="button">刷新列表</button>
+            <span id="tg-list-status" class="notice"></span>
+          </div>
+        </div>
+      </details>
+      <details class="settings-group" data-group="display">
+        <summary>显示与提醒（关键词 / 折叠 / 通知 / 声音 / 屏蔽恢复）</summary>
+        <div class="settings-group-body">
+          <section class="keybar showbar">
+            <button id="kw-open" type="button" class="kw-open">高亮关键词 · <span id="kw-count">0</span></button>
+            <label class="toggle"><input id="collapse-spam" type="checkbox" /> 自动折叠连续重复发言（只有紧挨着的同一个合约 / 同一段话才折；中间隔了别的消息就不折。同一个群里的同一个 CA 不分谁发的，不同群连续转发同一个 CA 也折；星标用户和重点关注用户发的任何消息，包括 CA，都不折，即使连续两条）</label>
+            <label class="toggle"><input id="context-collapsed" type="checkbox" /> 默认收起「前后 3 句」</label>
+            <label class="toggle"><input id="notify-star" type="checkbox" /> 星标合约弹系统通知（页面切到后台时才弹）</label>
+            <label class="toggle star-alert">星标用户发合约时
+              <select id="star-alert">
+                <option value="star-bell">响：清亮钟声</option>
+                <option value="star-harp">响：竖琴上行</option>
+                <option value="star-voice">响：语音播报</option>
+                <option value="sms">响：短信提示音</option>
+                <option value="off">不响</option>
+              </select>
+              <button id="star-alert-test" type="button">试听</button>
+            </label>
+            <label class="toggle star-alert">市值急速拉升时
+              <select id="surge-alert">
+                <option value="star-bell">响：清亮钟声</option>
+                <option value="star-harp">响：竖琴上行</option>
+                <option value="star-voice">响：语音播报</option>
+                <option value="surge-voice">响：市值急拉语音</option>
+                <option value="sms">响：短信提示音</option>
+                <option value="off">不响</option>
+              </select>
+              <button id="surge-alert-test" type="button">试听</button>
+            </label>
+            <label class="toggle star-alert" title="发送人的星标提示音设为「不响」时，关键词提醒也不会响">星标/重点关注用户发言命中关键词时
+              <select id="keyword-alert">
+                <option value="keyword-voice">响：关键词语音</option>
+                <option value="star-bell">响：清亮钟声</option>
+                <option value="star-harp">响：竖琴上行</option>
+                <option value="star-voice">响：语音播报</option>
+                <option value="sms">响：短信提示音</option>
+                <option value="off">不响</option>
+              </select>
+              <button id="keyword-alert-test" type="button">试听</button>
+            </label>
+            <span id="keywords-status" class="notice"></span>
+          </section>
+          <section class="keybar translation-bar">
+            <label>长文翻译
+              <span class="translation-hint">正文或引用有英文时会显示「译」按钮；点击后才调用 macOS 系统翻译，不常驻模型。</span>
+            </label>
+            <button id="translation-prepare" type="button">检查 / 准备语言包</button>
+            <span id="translation-status" class="notice">尚未检查</span>
+          </section>
+          <div id="blocked" class="blocked"></div>
+        </div>
+      </details>
+      <details class="settings-group" data-group="board">
+        <summary>喊单排行榜（峰值榜 / 实时榜 / 金狗榜 / 讨论榜 / 小市值榜）</summary>
+        <div class="settings-group-body">
+          <details class="board-help">
+            <summary>榜单说明（点开看）</summary>
+            <div class="group-hint">
+              <ul class="board-help-list">
+                <li>峰值榜、实时榜、金狗榜和小市值榜都只看近 12 小时提及，并要求讨论次数 ≥2 次；讨论榜要求 ≥2 个群、≥5 次且至少 2 个不同发送人。各榜留前 15 条，同一条消息里的每个 CA 分别统计。</li>
+                <li>首发市值优先取第一次 CA 卡片查到、且确实发生在首发附近的行情；缺价时依次用 GMGN 和备用历史 K 线回补，仍失败则标记「首发基准待补」。峰值是发现后最高，当前市值单独显示。</li>
+                <li>峰值榜、实时榜、金狗榜和小市值榜只收外盘发射 ≤24h 的合约；发射时间未知的不展示。</li>
+                <li><b>峰值榜</b>：后最高市值 ≥40K，峰值倍数 ≥1.5×。<b>实时榜</b>：同样 ≥1.5×，且当前 ≥1×。</li>
+                <li><b>金狗榜</b>：至少 2 次提及，不限群数，后最高 ≥200K。</li>
+                <li><b>讨论榜</b>：至少 2 个群、5 次提及，当前市值 15K–5M。<b>小市值榜</b>：15K–400K。</li>
+                <li>行情只在点「刷新行情」时拉取；貔貅和卖出税 ≥50% 不上榜。默认连“防卖出检查未确认”也不放行，只有打开下方补位开关才允许它们排在已确认币之后。</li>
+                <li>刷新后若有行情、安全或首发基准缺失，系统会在后台等 GMGN 冷却并分轮补全；补全全部走完或点「中断补全」后，都会立即用已补到的数据更新排行榜。一旦有消息卡片 CA 要补数据，后台会先让路，等卡片补完后再继续。</li>
+                <li>点一次「刷新行情」会先把当前可见范围内近 12 小时提到过的全部 CA 按「链 + 地址」去重后全量查询，不会按提及次数预筛，也不会凑满 15 条就停。全部查完行情、安全和峰值 K 线后，再按上述提及次数、发射时间、市值、倍数和安全条件统一筛选排名；已有缓存会复用。扫描中会显示已查询和剩余数量，可点「中断扫描」。</li>
+                <li>全量扫描每 12 个候选为一批，每批使用独立的短 GMGN 预算；达到调用或 35 秒预算后最短等待 3 秒，冷却中则等冷却结束，再继续下一批，不会把剩余批次记成缺失。补全中的临时网络失败最多重试 3 次，纯冷却不消耗次数，不需要再次点「刷新行情」；只有明确无数据或不支持链才放弃。</li>
+                <li>排行榜后台会用本机 SQLite 候选缓存保存去重 CA、首次/最近提及时间和聚合数据；有新提及或超过 120 秒会自动失效重建。该缓存只供排行榜刷新与补全后重建使用，不参与普通信息流加载或 CA 卡片查询。</li>
+                <li>查询确认的无效地址/缺少有效链会标记 30 天，钱包、非代币或 GMGN 与 DexScreener 都无交易对会标记 6 小时，后续刷新直接跳过，到期后才重新尝试；只有 GMGN 明确返回不支持该链时才做链级永久排除。</li>
+                <li>修改群范围、屏蔽项、成员筛选或“允许未验证币补位”时，旧榜会继续保留并标记设置已变化；点「刷新行情」生成新榜后才整体替换。当前构建实际完成后，即使当前为空也显示当前空榜；只有限频、超时、报错或中断、没有产出新结果时才保留旧榜。</li>
+                <li>浏览器只保留榜单内容和诊断，正常榜单最多复用 15 分钟；设置变化后失效的旧榜会保留到新榜替换。刷新中、补全完成、错误等临时状态不会跨页面刷新或服务重启恢复。</li>
+              </ul>
+            </div>
+          </details>
+          <div class="board-bar">
+            <div class="board-tabs">
+              <button type="button" class="board-tab is-on" data-board="peak" title="近 12 小时 · ≥2 次 · 外盘发射 ≤24h · 峰值 ≥40K · 峰值倍数 ≥1.5x">峰值榜</button>
+              <button type="button" class="board-tab" data-board="live" title="近 12 小时 · ≥2 次 · 外盘发射 ≤24h · 峰值倍数 ≥1.5x · 当前 ≥1x">实时榜</button>
+              <button type="button" class="board-tab" data-board="gold" title="近 12 小时 · ≥2 次 · 外盘发射 ≤24h · 发现后峰值 ≥200K">金狗榜</button>
+              <button type="button" class="board-tab" data-board="discuss" title="近 12 小时 · ≥5 次 · 15K–5M · ≥2 个群 · ≥2 个发送人">讨论榜</button>
+              <button type="button" class="board-tab" data-board="mcap" title="近 12 小时 · ≥2 次 · 外盘发射 ≤24h · 15K–400K，按当前市值从高到低">小市值榜</button>
+            </div>
+            <label class="toggle board-option" title="默认关闭。开启后，貔貅/卖出税检查没有返回明确结果的币可排在已确认币之后补位。">
+              <input id="board-allow-unverified" type="checkbox" />
+              允许未验证币补位
+            </label>
+            <button id="board-refresh" type="button">刷新行情</button>
+            <button id="board-cancel" type="button" hidden>中断补全</button>
+            <span id="board-status" class="notice"></span>
+          </div>
+          <div class="board-head">
+            <span>代币</span><span>首次发现</span><span class="board-num">峰值</span><span class="board-num">现在</span>
+          </div>
+          <div class="board-list" id="board-list"></div>
+        </div>
+      </details>
+
+      <p id="notice" class="notice"></p>
+    </section>
+
+    <main id="feed" class="feed"></main>
+    <div id="more" class="more" hidden>加载更早的消息…</div>
+    <footer class="site-foot">
+      群脉 · <a href="https://github.com/0x1ceeee/group-pulse" target="_blank" rel="noreferrer">GitHub</a>
+    </footer>
+    <button id="back-to-top" class="back-to-top" type="button" aria-label="回到页面顶部" title="回到顶部" tabindex="-1">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M5 11.5 12 4.5l7 7M12 4.5v15" />
+      </svg>
+    </button>
+    <div id="history-toast" class="history-toast" role="status" aria-live="polite" hidden>
+      <span id="history-toast-text">Telegram 历史消息已补齐</span>
+      <button id="history-toast-refresh" type="button">刷新查看</button>
+      <button id="history-toast-close" type="button" class="history-toast-close" aria-label="关闭提示">×</button>
+    </div>
+    <script src="/assets/feed.js?v=0.8.19-audit1"></script>
+    <script src="/assets/app.js?v=0.8.19-audit1"></script>
+  </body>
+</html>
