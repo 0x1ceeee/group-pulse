@@ -949,6 +949,7 @@ async def _ingest_card_async(
     *,
     notify: bool = True,
     enrich: bool = True,
+    defer_mentions: bool = False,
     settings_snapshot: dict[str, Any] | None = None,
 ) -> bool:
     card = _prepare_ingest_card(
@@ -958,7 +959,11 @@ async def _ingest_card_async(
     )
     if card is None:
         return False
-    published = await hub.publish_async(card, notify=notify)
+    published = await hub.publish_async(
+        card,
+        notify=notify,
+        defer_mentions=defer_mentions,
+    )
     if published:
         _schedule_card_enrichment(
             card,
@@ -986,7 +991,13 @@ async def _ingest_raw_message_async(
             "message": message,
         }
     )
-    await _ingest_card_async(card, settings_store, hub, token_index)
+    await _ingest_card_async(
+        card,
+        settings_store,
+        hub,
+        token_index,
+        defer_mentions=True,
+    )
 
 
 async def _pull_watched_groups(
@@ -1071,6 +1082,7 @@ async def _consume_stream(
             settings_store,
             hub,
             token_index,
+            defer_mentions=True,
         )
 
     await _read_sse(client, url, stop, on_payload)

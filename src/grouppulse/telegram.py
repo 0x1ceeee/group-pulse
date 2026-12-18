@@ -23,9 +23,9 @@ from .upstream import _ingest_card_async, _pause
 
 SESSION = "telegram.session"
 _RETRY_SECONDS = 15.0
-_RECONNECT_POLL_SECONDS = 5.0
+_RECONNECT_POLL_SECONDS = 0.5
 _INITIAL_HISTORY_DELAY_SECONDS = 8.0
-_RECONNECT_HISTORY_DELAY_SECONDS = 2.0
+_RECONNECT_HISTORY_DELAY_SECONDS = 0.25
 # Telegram 的 GetHistoryRequest 有独立限频；单群一次最多补这么多，避免一个
 # 高流量群在刚开代理时长时间占住启动流程。正常群远达不到这个数。
 _BACKFILL_LIMIT = 5000
@@ -321,7 +321,13 @@ async def _ingest_live_event(
     created = int(card.get("createTime") or 0)
     if created:
         logger.debug("Telegram 实时消息入流 {:.2f} 秒", max(0.0, time.time() - created))
-    published = await _ingest_card_async(card, store, hub, token_index)
+    published = await _ingest_card_async(
+        card,
+        store,
+        hub,
+        token_index,
+        defer_mentions=True,
+    )
     if not published or not getattr(event.message, "reply_to_msg_id", None):
         return published
 
@@ -365,6 +371,7 @@ async def _backfill_telegram_history(
     *,
     now: int | None = None,
     last_ids: dict[str, int] | None = None,
+    cursor_out: dict[str, int] | None = None,
 ) -> int:
     """把启动或重连前漏掉的 Telegram 消息按旧到新补进同一条信息流。"""
     inserted = 0
@@ -425,6 +432,12 @@ async def _backfill_telegram_history(
             if index % 20 == 0:
                 # 大批历史不能连续占满事件循环；留出时间窗口给页面接口和实时消息。
                 await asyncio.sleep(0.02)
+        if rows and cursor_out is not None and not stop.is_set():
+            newest_id = int(getattr(rows[0], "id", 0) or 0)
+            cursor_out[conversation_id] = max(
+                int(cursor_out.get(conversation_id) or 0),
+                newest_id,
+            )
 
         if len(rows) >= _BACKFILL_LIMIT:
             oldest_at = _message_timestamp(rows[-1])
@@ -444,7 +457,7 @@ async def _backfill_telegram_history(
 
 
 async def _last_telegram_ids(hub: Hub, chats: list[int]) -> dict[str, int]:
-    """记住断网前的游标；之后就算实时消息先到，也不会把中间缺口跳过去。"""
+    """连接建立时取上次落库游标；断线后的安全游标在实时流里单独维护。"""
     persist = hub.persist
     if persist is None:
         return {}
@@ -461,8 +474,10 @@ async def _history_sync_loop(
     stop: asyncio.Event,
     *,
     initial_last_ids: dict[str, int],
+    live_last_ids: dict[str, int] | None = None,
 ) -> None:
     """首次连接补一次；之后只在连接断开又恢复时补缺口。"""
+    known_last_ids = live_last_ids if live_last_ids is not None else {}
     await _pause(_INITIAL_HISTORY_DELAY_SECONDS, stop)
     try:
         await _backfill_telegram_history(
@@ -473,17 +488,20 @@ async def _history_sync_loop(
             chats,
             stop,
             last_ids=initial_last_ids,
+            cursor_out=known_last_ids,
         )
     except Exception as exc:  # noqa: BLE001 - 历史补齐失败不能拖垮实时监听
         logger.info("Telegram 启动历史补齐失败: {}", type(exc).__name__)
 
     was_online = client.is_connected()
-    offline_last_ids = initial_last_ids
+    offline_last_ids = {**initial_last_ids, **known_last_ids}
     while not stop.is_set():
         await _pause(_RECONNECT_POLL_SECONDS, stop)
         online = client.is_connected()
         if was_online and not online:
-            offline_last_ids = await _last_telegram_ids(hub, chats)
+            # 用实时入库时维护的游标，不在重连边缘重新查库，避免把刚收到的新 ID
+            # 当成断线前游标，从而跳过中间真正漏掉的消息。
+            offline_last_ids = {**initial_last_ids, **known_last_ids}
         if online and not was_online:
             await _pause(_RECONNECT_HISTORY_DELAY_SECONDS, stop)
             try:
@@ -495,6 +513,7 @@ async def _history_sync_loop(
                     chats,
                     stop,
                     last_ids=offline_last_ids,
+                    cursor_out=known_last_ids,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.info("Telegram 重连历史补齐失败: {}", type(exc).__name__)
@@ -521,16 +540,6 @@ async def _listen(
         await client.disconnect()
         return
 
-    # 必须是 async：Telethon 1.45 在派发时直接 await 回调，
-    # 同步函数会让它 await 一个 None，每条消息都吐一段 "Unhandled exception on on_message"。
-    quote_tasks: set[asyncio.Task[None]] = set()
-
-    async def on_message(event: Any) -> None:
-        try:
-            await _ingest_live_event(event, store, hub, token_index, quote_tasks)
-        except Exception as exc:  # noqa: BLE001 - 单条消息出问题不该拖垮这条连接
-            logger.info("Telegram 消息入库失败: {}", type(exc).__name__)
-
     targets = []
     for item in chats:
         try:
@@ -538,6 +547,34 @@ async def _listen(
         except ValueError:
             continue
     initial_last_ids = await _last_telegram_ids(hub, targets)
+    live_last_ids = dict(initial_last_ids)
+
+    # 必须是 async：Telethon 1.45 在派发时直接 await 回调，
+    # 同步函数会让它 await 一个 None，每条消息都吐一段 "Unhandled exception on on_message"。
+    quote_tasks: set[asyncio.Task[None]] = set()
+
+    async def on_message(event: Any) -> None:
+        try:
+            published = await _ingest_live_event(
+                event,
+                store,
+                hub,
+                token_index,
+                quote_tasks,
+            )
+            if published:
+                chat_id = getattr(event, "chat_id", None)
+                try:
+                    message_id = int(getattr(event.message, "id", 0) or 0)
+                except (TypeError, ValueError):
+                    message_id = 0
+                if chat_id is not None and message_id > 0:
+                    conversation_id = f"tg:{chat_id}"
+                    if message_id > int(live_last_ids.get(conversation_id) or 0):
+                        live_last_ids[conversation_id] = message_id
+        except Exception as exc:  # noqa: BLE001 - 单条消息出问题不该拖垮这条连接
+            logger.info("Telegram 消息入库失败: {}", type(exc).__name__)
+
     client.add_event_handler(on_message, events.NewMessage(chats=targets))
     logger.info("Telegram 已连上，跟 {} 个群/频道", len(targets))
     global _live_client
@@ -566,6 +603,7 @@ async def _listen(
             targets,
             stop,
             initial_last_ids=initial_last_ids,
+            live_last_ids=live_last_ids,
         )
     )
     try:

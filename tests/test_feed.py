@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -240,6 +241,78 @@ def test_hub_async_publish_persists_and_broadcasts(tmp_path: Path) -> None:
     assert event["type"] == "message"
     assert event["card"]["id"] == "async-card"
     assert persist.get("async-card")["text"] == "async ingest"
+    timing = hub.status()["timing"]
+    assert timing["publishWaitMs"]["count"] == 1
+    assert timing["publishMs"]["count"] == 1
+    assert timing["ingestAgeMs"]["count"] == 1
+
+
+def test_hub_deferred_mentions_do_not_delay_live_messages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    persist = CardStore(tmp_path / "feed.db")
+    hub = Hub(persist=persist)
+    now = int(time.time())
+    address = "0x" + "de" * 20
+    started = threading.Event()
+    release = threading.Event()
+    stats_calls: list[str] = []
+    original_stats = persist.mention_stats
+
+    def slow_stats(*args, **kwargs):
+        stats_calls.append(str(args[0]))
+        started.set()
+        assert release.wait(timeout=3)
+        return original_stats(*args, **kwargs)
+
+    monkeypatch.setattr(persist, "mention_stats", slow_stats)
+    cards = [
+        {
+            "id": f"live-{index}",
+            "conversationId": "12345678@chatroom",
+            "createTime": now + index,
+            "receivedAt": (now + index) * 1000,
+            "senderUsername": f"wxid_live_{index}",
+            "addresses": [address],
+            "tokenCards": [{"address": address, "chain": "bsc"}],
+        }
+        for index in range(2)
+    ]
+
+    async def run() -> list[dict]:
+        queue = hub.subscribe()
+        try:
+            for card in cards:
+                assert await hub.publish_async(card, defer_mentions=True) is True
+
+            messages = [
+                await asyncio.wait_for(queue.get(), timeout=1),
+                await asyncio.wait_for(queue.get(), timeout=1),
+            ]
+            assert [message["type"] for message in messages] == ["message", "message"]
+            await asyncio.to_thread(started.wait, 2)
+
+            # 提及统计还卡在后台，但两条实时消息已经送达。
+            assert queue.empty()
+            release.set()
+            patches = [
+                await asyncio.wait_for(queue.get(), timeout=2),
+                await asyncio.wait_for(queue.get(), timeout=2),
+            ]
+            await hub.close_async()
+            return patches
+        finally:
+            release.set()
+            hub.unsubscribe(queue)
+
+    patches = asyncio.run(run())
+    assert len(stats_calls) == 1
+    assert [patch["type"] for patch in patches] == ["patch", "patch"]
+    assert {
+        patch["card"]["mentions"]["total"]["count"] for patch in patches
+    } == {2}
+    assert hub.status()["timing"]["mentionsMs"]["count"] == 1
 
 
 def test_hub_clear_all_async_clears_memory_and_disk(tmp_path: Path) -> None:

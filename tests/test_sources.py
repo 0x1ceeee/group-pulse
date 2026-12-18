@@ -80,6 +80,191 @@ def test_direct_backfill_awaits_async_ingest() -> None:
     assert [item[2]["id"] for item in received] == ["new", "old"]
 
 
+def test_direct_stream_scans_changed_shard_and_drains_bursts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from grouppulse import direct
+
+    first = (
+        ("message_1.db", 1, 100),
+        ("message_2.db", 1, 100),
+    )
+    changed = (
+        ("message_1.db", 1, 100),
+        ("message_1.db-wal", 2, 180),
+        ("message_2.db", 1, 100),
+    )
+    signatures = [first, changed, changed, changed]
+    scans: list[set[str] | None] = []
+    waits: list[float] = []
+    ingested: list[dict] = []
+
+    class FakeReader:
+        calls = 0
+
+        def signature(self):
+            index = min(self.calls, len(signatures) - 1)
+            self.calls += 1
+            return signatures[index]
+
+        def new_messages(self, rooms, changed_shards=None):
+            scans.append(changed_shards)
+            if len(scans) == 1:
+                return [("room@chatroom", "测试群", {"id": "new"})]
+            return []
+
+    async def fake_wait(seconds: float, _stop: asyncio.Event) -> None:
+        waits.append(seconds)
+        if len(waits) >= 4:
+            _stop.set()
+
+    monkeypatch.setattr(direct, "_wait_poll", fake_wait)
+    monkeypatch.setattr(direct, "_FULL_RECONCILE_SECONDS", 10_000.0)
+
+    asyncio.run(
+        direct.direct_stream(
+            FakeReader(),  # type: ignore[arg-type]
+            lambda: None,
+            lambda _message, _room, _name: ingested.append({"ok": True}),
+            asyncio.Event(),
+        )
+    )
+
+    assert scans == [None, {"message_1.db"}]
+    assert waits == [
+        direct._BURST_POLL_SECONDS,
+        direct._POLL_SECONDS,
+        direct._POLL_SECONDS,
+        direct._POLL_SECONDS,
+    ]
+    assert ingested == [{"ok": True}]
+
+
+def test_direct_stream_keeps_periodic_full_reconcile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from grouppulse import direct
+
+    signature = (("message_1.db", 1, 100),)
+    scans: list[set[str] | None] = []
+    waits = 0
+
+    class Reader:
+        def signature(self):
+            return signature
+
+        def new_messages(self, _rooms, changed_shards=None):
+            scans.append(changed_shards)
+            return []
+
+    async def fake_wait(_seconds: float, stop: asyncio.Event) -> None:
+        nonlocal waits
+        waits += 1
+        if waits >= 2:
+            stop.set()
+
+    monkeypatch.setattr(direct, "_wait_poll", fake_wait)
+    monkeypatch.setattr(direct, "_FULL_RECONCILE_SECONDS", 0.0)
+
+    asyncio.run(
+        direct.direct_stream(
+            Reader(),  # type: ignore[arg-type]
+            lambda: None,
+            lambda _message, _room, _name: None,
+            asyncio.Event(),
+        )
+    )
+
+    assert scans == [None, None]
+
+
+def test_wechat_new_messages_can_limit_scan_to_changed_shard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from grouppulse.wechatdb import WeChatDB
+
+    reader = WeChatDB(Path("/not-used"), b"\0" * 32)
+    opened: list[Path] = []
+
+    class FakeConnection:
+        def execute(self, *_args, **_kwargs):
+            return SimpleNamespace(fetchall=lambda: [])
+
+    def fake_open(path: Path):
+        opened.append(path)
+        return FakeConnection()
+
+    monkeypatch.setattr(reader, "shards", lambda: [Path("message_1.db"), Path("message_2.db")])
+    monkeypatch.setattr(reader, "_shard_tables", lambda _path: {"t": "room@chatroom"})
+    monkeypatch.setattr(reader, "_open", fake_open)
+
+    assert reader.new_messages(None, {"message_2.db"}) == []
+    assert opened == [Path("message_2.db")]
+
+
+def test_telegram_reconnect_backfill_uses_last_live_cursor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from grouppulse import telegram
+
+    stop = asyncio.Event()
+    calls: list[dict[str, int]] = []
+    pauses: list[float] = []
+
+    class FakeClient:
+        online = True
+
+        def is_connected(self) -> bool:
+            return self.online
+
+    client = FakeClient()
+
+    async def fake_pause(seconds: float, _stop: asyncio.Event) -> None:
+        pauses.append(seconds)
+        if seconds == telegram._RECONNECT_POLL_SECONDS:
+            client.online = not client.online
+
+    async def fake_backfill(
+        _client,
+        _store,
+        _hub,
+        _token_index,
+        _chats,
+        _stop,
+        *,
+        last_ids=None,
+        cursor_out=None,
+    ) -> int:
+        calls.append(dict(last_ids or {}))
+        if len(calls) == 2:
+            stop.set()
+        return 0
+
+    monkeypatch.setattr(telegram, "_pause", fake_pause)
+    monkeypatch.setattr(telegram, "_backfill_telegram_history", fake_backfill)
+
+    asyncio.run(
+        telegram._history_sync_loop(
+            client,
+            None,  # type: ignore[arg-type]
+            None,  # type: ignore[arg-type]
+            None,  # type: ignore[arg-type]
+            [-1001],
+            stop,
+            initial_last_ids={"tg:-1001": 10},
+            live_last_ids={"tg:-1001": 20},
+        )
+    )
+
+    assert calls == [{"tg:-1001": 10}, {"tg:-1001": 20}]
+    assert pauses == [
+        telegram._INITIAL_HISTORY_DELAY_SECONDS,
+        telegram._RECONNECT_POLL_SECONDS,
+        telegram._RECONNECT_POLL_SECONDS,
+        telegram._RECONNECT_HISTORY_DELAY_SECONDS,
+    ]
+
+
 def test_remote_image_hosts_are_allowlisted() -> None:
     assert allowed_sticker_url("https://emoji.qpic.cn/sticker.png")
     assert allowed_sticker_url("https://szextshort.weixin.qq.com/x")
@@ -280,6 +465,7 @@ def test_telegram_history_backfills_gap_oldest_first(
 
             return generate()
 
+    cursor: dict[str, int] = {}
     inserted = asyncio.run(
         telegram._backfill_telegram_history(
             FakeClient(),
@@ -289,6 +475,7 @@ def test_telegram_history_backfills_gap_oldest_first(
             [-100123],
             asyncio.Event(),
             now=now,
+            cursor_out=cursor,
         )
     )
 
@@ -301,6 +488,7 @@ def test_telegram_history_backfills_gap_oldest_first(
     assert cards[1]["addresses"] == ["0x" + "a" * 40]
     assert persist.latest_telegram_id(conversation) == 42
     assert persist.latest_telegram_ids([conversation]) == {conversation: 42}
+    assert cursor == {conversation: 42}
     assert hub.status()["telegramHistoryCount"] == 2
     assert hub.status()["telegramHistoryAt"] > 0
 

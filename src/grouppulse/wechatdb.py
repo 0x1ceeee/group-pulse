@@ -514,11 +514,21 @@ class WeChatDB:
                 self._shard_tables(path)
             self._primed = True
 
-    def new_messages(self, rooms: set[str] | None) -> list[tuple[str, str, dict[str, Any]]]:
-        """自上次调用以来的新消息 (群, 群名, 消息)。rooms 为 None 时看全部群。"""
+    def new_messages(
+        self,
+        rooms: set[str] | None,
+        changed_shards: set[str] | None = None,
+    ) -> list[tuple[str, str, dict[str, Any]]]:
+        """自上次调用以来的新消息 (群, 群名, 消息)。
+
+        rooms 为 None 时看全部群；changed_shards 给定时只查发生变化的分片。
+        游标仍在单条消息的 local_id 上，因此部分扫描和全量扫描不会重复或跳过。
+        """
         out: list[tuple[str, str, dict[str, Any]]] = []
         with self._lock:
             for path in self.shards():
+                if changed_shards is not None and path.name not in changed_shards:
+                    continue
                 tables = self._shard_tables(path)
                 conn = self._open(path)
                 for table, room in tables.items():

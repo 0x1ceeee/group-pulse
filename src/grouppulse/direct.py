@@ -22,6 +22,10 @@ _RETRY_AFTER = 30.0
 # 库文件变化靠轮询发现，这个值就是"最坏情况下白等多久"。
 # 0.1 秒意味着每秒 10 次 stat，开销可以忽略，但省下 0.2 秒感知延迟。
 _POLL_SECONDS = 0.1
+# 已经读到一批后先快速补查，尽快把同一波连发消息排空；安静后恢复 0.1 秒。
+_BURST_POLL_SECONDS = 0.02
+# 分片级增量之外定期全扫一次，给文件标记异常留一条兜底路径。
+_FULL_RECONCILE_SECONDS = 60.0
 _IMAGE_FIELDS = ("image_aes_key", "image_xor_key")
 _HEX = set("0123456789abcdefABCDEF")
 
@@ -112,6 +116,30 @@ def parse_image_keys(info: dict[str, str]) -> tuple[bytes, int] | None:
         return aes.encode("ascii"), int(xor, 0) & 0xFF
     except ValueError:
         return None
+
+
+def _changed_shards(
+    before: tuple[tuple[str, int, int], ...],
+    after: tuple[tuple[str, int, int], ...],
+) -> set[str]:
+    """从前后两次 stat 签名找出变过的聊天分片，WAL 变化归到对应主库。"""
+    old = {name: (mtime, size) for name, mtime, size in before}
+    new = {name: (mtime, size) for name, mtime, size in after}
+    changed: set[str] = set()
+    for name in old.keys() | new.keys():
+        if old.get(name) == new.get(name):
+            continue
+        shard = name[:-4] if name.endswith("-wal") else name
+        if shard.startswith("message_") and shard.endswith(".db"):
+            changed.add(shard)
+    return changed
+
+
+async def _wait_poll(seconds: float, stop: asyncio.Event) -> None:
+    try:
+        await asyncio.wait_for(stop.wait(), timeout=seconds)
+    except TimeoutError:
+        pass
 
 
 class DirectSource:
@@ -257,11 +285,23 @@ async def direct_stream(
 ) -> None:
     last: Any = None
     lag_logged = 0.0
+    full_reconcile_at = 0.0
     while not stop.is_set():
         signature = await asyncio.to_thread(reader.signature)
-        if signature != last:
+        now_mono = time.monotonic()
+        periodic = now_mono >= full_reconcile_at
+        if signature != last or periodic:
+            full_scan = last is None or periodic
+            changed = None if full_scan else _changed_shards(last, signature)
             last = signature
-            rows = await asyncio.to_thread(reader.new_messages, rooms_for())
+            if full_scan:
+                full_reconcile_at = now_mono + _FULL_RECONCILE_SECONDS
+            scan_started = time.perf_counter()
+            rows = await asyncio.to_thread(
+                reader.new_messages,
+                rooms_for(),
+                changed,
+            )
             for room, name, message in rows:
                 result = ingest(message, room, name)
                 if inspect.isawaitable(result):
@@ -273,5 +313,14 @@ async def direct_stream(
                 lag_logged = now
                 newest = max((int(item[2].get("createTime") or 0) for item in rows), default=0)
                 if newest:
-                    logger.info("实测端到端延迟 {:.1f} 秒", now - newest)
-        await asyncio.sleep(_POLL_SECONDS)
+                    logger.info(
+                        "实测端到端延迟 {:.1f} 秒，查库 {:.0f} 毫秒",
+                        now - newest,
+                        (time.perf_counter() - scan_started) * 1000,
+                    )
+            await _wait_poll(
+                _BURST_POLL_SECONDS if rows else _POLL_SECONDS,
+                stop,
+            )
+            continue
+        await _wait_poll(_POLL_SECONDS, stop)

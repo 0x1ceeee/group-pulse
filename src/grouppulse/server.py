@@ -2565,6 +2565,7 @@ def create_app() -> FastAPI:
             board_refresh_task.cancel()
             await asyncio.gather(board_refresh_task, return_exceptions=True)
         await token_index.close_enrichment_tasks()
+        await hub.close_async()
         # 退出前把攒着的东西落盘：卡片缓存和"合约首发"记录都是攒批写的。
         persist.flush()
         token_index.calls.flush()
