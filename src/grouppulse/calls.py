@@ -16,7 +16,7 @@ from typing import Any
 from .config import harden
 
 _MAX_ENTRIES = 5000
-_KEEP_SECONDS = 30 * 24 * 3600
+_KEEP_SECONDS = 14 * 24 * 3600
 _FIRST_QUOTE_GRACE_SECONDS = 120
 
 
@@ -199,7 +199,7 @@ class CallIndex:
             self._items.pop(key, None)
 
     def prune(self) -> None:
-        """维护任务：删掉 30 天前不再活跃的地址记录。"""
+        """维护任务：删掉 14 天前不再活跃的地址记录。"""
         cutoff = time.time() - _KEEP_SECONDS
         with self._lock:
             stale = [

@@ -809,7 +809,7 @@ def test_token_peak_merges_snapshot_kline_and_live_and_persists() -> None:
         def board_mcap_peak(self, value: str, **kwargs) -> dict:
             assert value == address
             assert kwargs["chain"] == "robinhood"
-            assert kwargs["window_seconds"] == 30 * 24 * 3600
+            assert kwargs["window_seconds"] == 14 * 24 * 3600
             return {"lifetimeMcap": 4_500_000, "lifetimeAt": first_at + 120}
 
         def observe_board_mcap(
@@ -860,8 +860,8 @@ def test_token_peak_merges_snapshot_kline_and_live_and_persists() -> None:
     assert out["peak"]["checkedAt"] == now
     assert not needs_peak_refresh({"tokenCards": [out]}, now=now)
     assert observed == [
-        (address, 2_390_000, 30 * 24 * 3600, first_at),
-        (address, 7_496_267, 30 * 24 * 3600, first_at + 6 * 3600),
+        (address, 2_390_000, 14 * 24 * 3600, first_at),
+        (address, 7_496_267, 14 * 24 * 3600, first_at + 6 * 3600),
     ]
 
 
@@ -1978,7 +1978,7 @@ def test_call_index_corrects_out_of_order_first_card(tmp_path: Path) -> None:
 
 
 def test_call_index_extends_retention_after_recent_mention(tmp_path: Path) -> None:
-    """calls.json 的首发记录也按最近一次提及续期，连续 30 天无提及才删除。"""
+    """calls.json 的首发记录也按最近一次提及续期，连续 14 天无提及才删除。"""
     from grouppulse.calls import CallIndex
 
     path = tmp_path / "calls.json"
@@ -1986,7 +1986,7 @@ def test_call_index_extends_retention_after_recent_mention(tmp_path: Path) -> No
     index = CallIndex(path)
     active = "0x" + "71" * 20
     inactive = "0x" + "72" * 20
-    first_at = now - 40 * 86400
+    first_at = now - 20 * 86400
     index.touch(active, "first-card", first_at, chain="bsc")
     index.set_mcap(active, 100_000, chain="bsc", quote_at=first_at + 10)
     index.touch(inactive, "old-card", first_at, chain="bsc")

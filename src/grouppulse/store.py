@@ -1,7 +1,7 @@
 """把信息流卡片落到本机 SQLite。
 
 普通消息和市值异动卡只留 12 小时。CA 卡片的首发、有效基准和最新代表卡按最近一次提及
-滑动保留 30 天（30 天内再提及会自动续期）；主动插入卡若正好是该 CA 的首次发现，也按
+滑动保留 14 天（14 天内再提及会自动续期）；主动插入卡若正好是该 CA 的首次发现，也按
 首发卡保留，其余同样 12 小时后清除。
 """
 
@@ -20,10 +20,10 @@ from .config import display_group_ids, group_senders_by_id, harden
 # 原始信息流，包括普通聊天和大部分 CA 重复提及。
 KEEP_SECONDS = 12 * 3600
 # CA 分析仍要跨天比较首发和当前倍数，所以每个 CA 单独留首发 / 最新代表卡。
-CA_KEEP_SECONDS = 30 * 24 * 3600
+CA_KEEP_SECONDS = 14 * 24 * 3600
 # 排行榜候选物化缓存只用于后台刷新链路；短 TTL 防止时间窗口推进后计数过旧。
 BOARD_CANDIDATE_CACHE_TTL = 120.0
-QUERY_REJECTION_INVALID_TTL = 30 * 24 * 3600
+QUERY_REJECTION_INVALID_TTL = 14 * 24 * 3600
 QUERY_REJECTION_NO_PAIR_TTL = 6 * 3600
 # 「同一个人连续说话」算一串：相邻两条间隔不超过这个值。跟前端堆叠用的
 # STACK_GAP_SEC（web/feed.js）保持一致，不然上下文和视觉上的分簇会对不上。
@@ -270,7 +270,7 @@ class CardStore:
             "ON unsupported_chains(checked_at)"
         )
         # 聊天正文会被 12 小时保留期清掉，但这张小表只记 CA 提及事实：
-        # 地址、群和卡片 id，不保存正文，用来算 30 天累计次数与去重群数。
+        # 地址、群和卡片 id，不保存正文，用来算 14 天累计次数与去重群数。
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS ca_mentions (
@@ -314,7 +314,7 @@ class CardStore:
             "CREATE INDEX IF NOT EXISTS idx_ca_mentions_time "
             "ON ca_mentions(create_time)"
         )
-        # 每个 CA 的滑动保留窗口：最近一次被提及后重新续 30 天。
+        # 每个 CA 的滑动保留窗口：最近一次被提及后重新续 14 天。
         # 卡片正文仍按 12 小时 / 代表卡清理，首发代表卡和首发信息跟着这张表保留。
         self._conn.execute(
             """
@@ -441,7 +441,7 @@ class CardStore:
             )
             self._conn.execute("PRAGMA user_version = 1")
         if schema_version < 2:
-            # 屏蔽发言人要同时影响卡片和 30 天累计，必须在轻量索引里留下发言人。
+            # 屏蔽发言人要同时影响卡片和 14 天累计，必须在轻量索引里留下发言人。
             self._conn.execute(
                 """
                 UPDATE ca_mentions AS mention
@@ -1040,6 +1040,7 @@ class CardStore:
             if key:
                 addresses.add(key)
         updated_at = time.time_ns() // 1000
+        retention_cutoff = int(time.time()) - CA_KEEP_SECONDS
         for key in addresses:
             chain = _chain_for_address(card, key)
             self._conn.execute(
@@ -1066,18 +1067,42 @@ class CardStore:
                     updated_at,
                 ),
             )
-            keep_until = create_time + CA_KEEP_SECONDS
-            self._conn.execute(
-                """
-                INSERT INTO ca_retention(address_key, first_at, last_at, keep_until)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(address_key) DO UPDATE SET
-                    first_at = MIN(ca_retention.first_at, excluded.first_at),
-                    last_at = MAX(ca_retention.last_at, excluded.last_at),
-                    keep_until = MAX(ca_retention.last_at, excluded.last_at) + ?
-                """,
-                (key, create_time, create_time, keep_until, CA_KEEP_SECONDS),
-            )
+            if create_time >= retention_cutoff:
+                keep_until = create_time + CA_KEEP_SECONDS
+                self._conn.execute(
+                    """
+                    INSERT INTO ca_retention(address_key, first_at, last_at, keep_until)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(address_key) DO UPDATE SET
+                        first_at = MIN(ca_retention.first_at, excluded.first_at),
+                        last_at = MAX(ca_retention.last_at, excluded.last_at),
+                        keep_until = MAX(ca_retention.last_at, excluded.last_at) + ?
+                    """,
+                    (key, create_time, create_time, keep_until, CA_KEEP_SECONDS),
+                )
+            else:
+                # 一张卡可能同时提到活跃 CA 和早已过期的 CA。重新记录代表卡时，
+                # 旧提及只能更新仍然活跃的记录，不能把已过期的 CA 重新写回来。
+                self._conn.execute(
+                    """
+                    UPDATE ca_retention
+                    SET first_at = CASE
+                            WHEN first_at <= 0 THEN ?
+                            ELSE MIN(first_at, ?)
+                        END,
+                        last_at = MAX(last_at, ?),
+                        keep_until = MAX(last_at, ?) + ?
+                    WHERE address_key = ?
+                    """,
+                    (
+                        create_time,
+                        create_time,
+                        create_time,
+                        create_time,
+                        CA_KEEP_SECONDS,
+                        key,
+                    ),
+                )
 
     def flush(self) -> None:
         with self._lock:
@@ -1315,8 +1340,8 @@ class CardStore:
         senders_by_group: dict[str, list[str]] | None = None,
         blocked_senders: list[str] | None = None,
     ) -> tuple[list[dict[str, Any]], bool]:
-        # 普通模式只翻 12 小时原始信息流；“只看 CA”会进入 30 天代表卡归档。
-        # 异动卡不属于 30 天归档；主动插入卡按普通 CA 卡处理，留着由清理决定是否保留首发。
+        # 普通模式只翻 12 小时原始信息流；“只看 CA”会进入 14 天代表卡归档。
+        # 异动卡不属于 14 天归档；主动插入卡按普通 CA 卡处理，留着由清理决定是否保留首发。
         raw_cutoff = self.cutoff()
         cutoff = self.ca_cutoff() if ca_only else raw_cutoff
         size = max(1, min(int(limit), 80))
@@ -1827,8 +1852,8 @@ class CardStore:
         """按保留期清理普通消息、CA 代表卡和首发信息。
 
         普通消息和自动异动卡只留 12 小时；主动插入卡也按 12 小时清理，但如果它正好是
-        该 CA 的首次发现，就作为首发代表卡保留。CA 的保留期是滑动窗口：最近 30 天内
-        每再次被提及一次，就重新续 30 天；连续 30 天没有任何提及才连同首发卡、首发市值
+        该 CA 的首次发现，就作为首发代表卡保留。CA 的保留期是滑动窗口：最近 14 天内
+        每再次被提及一次，就重新续 14 天；连续 14 天没有任何提及才连同首发卡、首发市值
         等信息一起清除。活跃 CA 只留：
         - 第一次出现的卡（包括首次就是主动插入的卡）；
         - 第一次查到有效市值的聊天卡；
@@ -1944,7 +1969,7 @@ class CardStore:
                 """,
                 (CA_KEEP_SECONDS, CA_KEEP_SECONDS),
             )
-            # 连续 30 天没有任何提及的 CA 到期；活跃 CA 的有效期从最近一次提及重新起算。
+            # 连续 14 天没有任何提及的 CA 到期；活跃 CA 的有效期从最近一次提及重新起算。
             self._conn.execute(
                 "DELETE FROM ca_retention WHERE last_at < ?",
                 (ca_cutoff,),
@@ -2076,7 +2101,7 @@ class CardStore:
                 SELECT id FROM ranked WHERE priced_rank = 1
                 """,
             )
-            # 旧库升级时，首发代表卡可能早于 30 天，补回它的提及索引，后续统计和
+            # 旧库升级时，首发代表卡可能早于 14 天，补回它的提及索引，后续统计和
             # 首发快照才能继续找到这张卡。
             for (payload,) in self._conn.execute(
                 "SELECT payload FROM cards "
@@ -2116,6 +2141,13 @@ class CardStore:
                 "DELETE FROM board_candidate_cache WHERE last_at < ?",
                 (ca_cutoff,),
             )
+            # 旧版本写入的 30 天负缓存也要立即收紧到新的 14 天规则。
+            self._conn.execute(
+                "UPDATE board_query_rejections "
+                "SET expires_at = MIN(expires_at, checked_at + ?) "
+                "WHERE reason = 'invalid_address_or_chain'",
+                (QUERY_REJECTION_INVALID_TTL,),
+            )
             self._conn.execute(
                 "DELETE FROM board_query_rejections WHERE expires_at <= ?",
                 (int(time.time()),),
@@ -2128,8 +2160,8 @@ class CardStore:
                 "DELETE FROM unsupported_chains WHERE checked_at < ?",
                 (ca_cutoff,),
             )
-            # 首发基准跟着 CA 的滑动窗口走：活跃 CA 即使首发已超过 30 天也保留；
-            # 连续 30 天没再提及的 CA 连同旧基准一起清除。
+            # 首发基准跟着 CA 的滑动窗口走：活跃 CA 即使首发已超过 14 天也保留；
+            # 连续 14 天没再提及的 CA 连同旧基准一起清除。
             active_addresses = {
                 str(row[0])
                 for row in self._conn.execute(
@@ -2493,7 +2525,7 @@ class CardStore:
         chain: str = "",
         settings: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """返回 CA 的最近 12 小时和 30 天累计提及次数 / 去重群数。
+        """返回 CA 的最近 12 小时和 14 天累计提及次数 / 去重群数。
 
         传入当前设置时，卡片统计与讨论榜使用同一套可见性规则：屏蔽的群和发言人、
         当前选中的群，以及“只听部分人”的群成员筛选都在计数前生效。
@@ -2618,7 +2650,7 @@ class CardStore:
             "count": recent_count,
             "groups": recent_groups,
             "recent": {"count": recent_count, "groups": recent_groups},
-            "total": {"count": total_count, "groups": total_groups, "days": 30},
+            "total": {"count": total_count, "groups": total_groups, "days": 14},
         }
         if first_mention and first_payload:
             stats["first"] = {

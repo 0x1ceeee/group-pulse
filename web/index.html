@@ -7,7 +7,7 @@
     <title>群脉</title>
     <link rel="icon" href="/assets/favicon.png" type="image/png" sizes="128x128" />
     <link rel="apple-touch-icon" href="/assets/favicon.png" />
-    <link rel="stylesheet" href="/assets/app.css?v=0.8.19-audit3" />
+    <link rel="stylesheet" href="/assets/app.css?v=0.8.19-ret14" />
   </head>
   <body>
     <header class="top">
@@ -225,7 +225,7 @@
                 <li>点一次「刷新行情」会先把当前可见范围内近 12 小时提到过的全部 CA 按「链 + 地址」去重后全量查询，不会按提及次数预筛，也不会凑满 15 条就停。全部查完行情、安全和峰值 K 线后，再按上述提及次数、发射时间、市值、倍数和安全条件统一筛选排名；已有缓存会复用。扫描中会显示已查询和剩余数量，可点「中断扫描」。</li>
                 <li>全量扫描每 12 个候选为一批，每批使用独立的短 GMGN 预算；达到调用或 35 秒预算后最短等待 3 秒，冷却中则等冷却结束，再继续下一批，不会把剩余批次记成缺失。补全中的临时网络失败最多重试 3 次，纯冷却不消耗次数，不需要再次点「刷新行情」；只有明确无数据或不支持链才放弃。</li>
                 <li>排行榜后台会用本机 SQLite 候选缓存保存去重 CA、首次/最近提及时间和聚合数据；有新提及或超过 120 秒会自动失效重建。该缓存只供排行榜刷新与补全后重建使用，不参与普通信息流加载或 CA 卡片查询。</li>
-                <li>查询确认的无效地址/缺少有效链会标记 30 天，钱包、非代币或 GMGN 与 DexScreener 都无交易对会标记 6 小时，后续刷新直接跳过，到期后才重新尝试；只有 GMGN 明确返回不支持该链时才做链级永久排除。</li>
+                <li>查询确认的无效地址/缺少有效链会标记 14 天，钱包、非代币或 GMGN 与 DexScreener 都无交易对会标记 6 小时，后续刷新直接跳过，到期后才重新尝试；只有 GMGN 明确返回不支持该链时才做链级永久排除。</li>
                 <li>修改群范围、屏蔽项、成员筛选或“允许未验证币补位”时，旧榜会继续保留并标记设置已变化；点「刷新行情」生成新榜后才整体替换。当前构建实际完成后，即使当前为空也显示当前空榜；只有限频、超时、报错或中断、没有产出新结果时才保留旧榜。</li>
                 <li>浏览器只保留榜单内容和诊断，正常榜单最多复用 15 分钟；设置变化后失效的旧榜会保留到新榜替换。刷新中、补全完成、错误等临时状态不会跨页面刷新或服务重启恢复。</li>
               </ul>
@@ -272,7 +272,7 @@
       <button id="history-toast-refresh" type="button">刷新查看</button>
       <button id="history-toast-close" type="button" class="history-toast-close" aria-label="关闭提示">×</button>
     </div>
-    <script src="/assets/feed.js?v=0.8.19-audit3"></script>
-    <script src="/assets/app.js?v=0.8.19-audit3"></script>
+    <script src="/assets/feed.js?v=0.8.19-ret14"></script>
+    <script src="/assets/app.js?v=0.8.19-ret14"></script>
   </body>
 </html>

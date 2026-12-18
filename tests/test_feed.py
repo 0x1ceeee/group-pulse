@@ -1086,7 +1086,7 @@ def test_card_mentions_count_groups_and_times(tmp_path: Path) -> None:
         "count": 3,
         "groups": 2,
         "recent": {"count": 3, "groups": 2},
-        "total": {"count": 3, "groups": 2, "days": 30},
+        "total": {"count": 3, "groups": 2, "days": 14},
         "first": {
             "at": now - 120,
             "conversationId": "g1@chatroom",
@@ -1106,7 +1106,7 @@ def test_card_mentions_count_groups_and_times(tmp_path: Path) -> None:
 
 
 def test_mention_stats_apply_visibility_settings_after_prune(tmp_path: Path) -> None:
-    """卡片提及次数与讨论榜共用屏蔽、选群和群成员筛选，30 天累计也不漏。"""
+    """卡片提及次数与讨论榜共用屏蔽、选群和群成员筛选，14 天累计也不漏。"""
     store = CardStore(tmp_path / "feed.db")
     now = int(time.time())
     address = "0x" + "ac" * 20
@@ -1158,7 +1158,7 @@ def test_mention_stats_apply_visibility_settings_after_prune(tmp_path: Path) -> 
 
     stats = store.mention_stats(address, settings=settings)
     assert stats["recent"] == {"count": 1, "groups": 1}
-    assert stats["total"] == {"count": 2, "groups": 2, "days": 30}
+    assert stats["total"] == {"count": 2, "groups": 2, "days": 14}
     assert stats["first"]["conversationId"] == "g1@chatroom"
     assert stats["first"]["senderUsername"] == "wxid_alpha"
     assert store.mention_stats(blocked_only, settings=settings) == {}
@@ -1216,7 +1216,7 @@ def test_context_endpoint_returns_lazy_neighbours(client: TestClient) -> None:
 def test_store_prune_removes_expired_cards(tmp_path: Path) -> None:
     store = CardStore(tmp_path / "feed.db")
     now = int(time.time())
-    for card_id, created in (("old", now - 31 * 86400), ("new", now)):
+    for card_id, created in (("old", now - 15 * 86400), ("new", now)):
         store.save(
             {
                 "id": card_id,
@@ -1230,10 +1230,63 @@ def test_store_prune_removes_expired_cards(tmp_path: Path) -> None:
     assert store.count() == 1
 
 
+def test_query_rejection_invalid_ttl_is_capped_at_14_days(tmp_path: Path) -> None:
+    store = CardStore(tmp_path / "feed.db")
+    store.mark_query_rejection(
+        "0x" + "ef" * 20,
+        "bsc",
+        reason="invalid_address_or_chain",
+        ttl=30 * 86400,
+    )
+    store.prune()
+    now = int(time.time())
+    assert len(store.query_rejected_keys(now=now + 13 * 86400)) == 1
+    assert store.query_rejected_keys(now=now + 15 * 86400) == set()
+
+
+def test_prune_does_not_revive_expired_ca_from_a_shared_kept_card(
+    tmp_path: Path,
+) -> None:
+    store = CardStore(tmp_path / "feed.db")
+    now = int(time.time())
+    active = "0x" + "a1" * 20
+    expired = "0x" + "b2" * 20
+    store.save(
+        {
+            "id": "shared-first",
+            "conversationId": "g1@chatroom",
+            "createTime": now - 20 * 86400,
+            "receivedAt": (now - 20 * 86400) * 1000,
+            "addresses": [active, expired],
+        }
+    )
+    store.save(
+        {
+            "id": "active-latest",
+            "conversationId": "g1@chatroom",
+            "createTime": now - 86400,
+            "receivedAt": (now - 86400) * 1000,
+            "addresses": [active],
+        }
+    )
+
+    store.prune()
+    retained = {
+        row[0]
+        for row in store._conn.execute(
+            "SELECT address_key FROM ca_retention"
+        ).fetchall()
+    }
+
+    assert active in retained
+    assert expired not in retained
+    assert store.get("shared-first") is not None
+
+
 def test_ca_retention_slides_with_latest_mention_and_expires_after_gap(
     tmp_path: Path,
 ) -> None:
-    """首发卡和首发基准按最近一次提及续 30 天，连续 30 天无提及才删除。"""
+    """首发卡和首发基准按最近一次提及续 14 天，连续 14 天无提及才删除。"""
     store = CardStore(tmp_path / "feed.db")
     now = int(time.time())
     ca = "0x" + "ab" * 20
@@ -1258,62 +1311,62 @@ def test_ca_retention_slides_with_latest_mention_and_expires_after_gap(
             }
         )
 
-    save("first-40d", 40 * 86400, ca)
-    save("first-priced-39d", 39 * 86400, ca, 100_000)
+    save("first-20d", 20 * 86400, ca)
+    save("first-priced-19d", 19 * 86400, ca, 100_000)
     save("recent-10d", 10 * 86400, ca, 200_000)
-    save("dead-31d", 31 * 86400, dead_ca, 50_000)
+    save("dead-15d", 15 * 86400, dead_ca, 50_000)
     store.observe_contract_base(
         ca,
         chain="bsc",
-        first_at=now - 40 * 86400,
-        base_at=now - 39 * 86400,
+        first_at=now - 20 * 86400,
+        base_at=now - 19 * 86400,
         base_mcap=100_000,
         source="verified",
     )
     store.observe_contract_base(
         dead_ca,
         chain="bsc",
-        first_at=now - 31 * 86400,
-        base_at=now - 31 * 86400,
+        first_at=now - 15 * 86400,
+        base_at=now - 15 * 86400,
         base_mcap=50_000,
         source="verified",
     )
 
     store.prune()
 
-    assert store.get("first-40d") is not None
-    assert store.get("first-priced-39d") is not None
+    assert store.get("first-20d") is not None
+    assert store.get("first-priced-19d") is not None
     assert store.get("recent-10d") is not None
-    assert store.get("dead-31d") is None
-    assert store.contract_base(ca, chain="bsc", first_at=now - 40 * 86400)["baseMcap"] == 100_000
-    assert store.contract_base(dead_ca, chain="bsc", first_at=now - 31 * 86400) == {}
+    assert store.get("dead-15d") is None
+    assert store.contract_base(ca, chain="bsc", first_at=now - 20 * 86400)["baseMcap"] == 100_000
+    assert store.contract_base(dead_ca, chain="bsc", first_at=now - 15 * 86400) == {}
 
     archived, _ = store.page(limit=80, ca_only=True)
     archived_ids = {item["id"] for item in archived}
-    assert {"first-40d", "first-priced-39d", "recent-10d"} <= archived_ids
-    assert "dead-31d" not in archived_ids
+    assert {"first-20d", "first-priced-19d", "recent-10d"} <= archived_ids
+    assert "dead-15d" not in archived_ids
 
     snapshot = store.contract_snapshot(ca)
-    assert snapshot["firstAt"] == now - 40 * 86400
+    assert snapshot["firstAt"] == now - 20 * 86400
     assert snapshot["baseMcap"] == 100_000
     assert snapshot["lastMcap"] == 200_000
 
     stats = store.mention_stats(ca)
     assert stats["recent"]["count"] == 0
     assert stats["total"]["count"] == 1
-    assert stats["first"]["at"] == now - 40 * 86400
+    assert stats["first"]["at"] == now - 20 * 86400
 
     searched = {item["id"] for item in store.search("ca card")[0]}
-    assert {"first-40d", "first-priced-39d", "recent-10d"} <= searched
+    assert {"first-20d", "first-priced-19d", "recent-10d"} <= searched
 
     candidates = {row["address"]: row for row in store.ca_candidates(limit=None, hours=12 * 24)}
-    assert candidates[ca]["firstAt"] == now - 40 * 86400
+    assert candidates[ca]["firstAt"] == now - 20 * 86400
     assert candidates[ca]["baseMcap"] == 100_000
     assert candidates[ca]["lastMcap"] == 200_000
 
     restarted = CardStore(tmp_path / "feed.db")
     after_restart, _ = restarted.page(limit=80, ca_only=True)
-    assert {"first-40d", "first-priced-39d", "recent-10d"} <= {item["id"] for item in after_restart}
+    assert {"first-20d", "first-priced-19d", "recent-10d"} <= {item["id"] for item in after_restart}
 
 
 def test_store_search_filters_without_client_paging(tmp_path: Path) -> None:

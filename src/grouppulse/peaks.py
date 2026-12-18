@@ -10,7 +10,7 @@ from loguru import logger
 
 from .tokens import format_mcap, kline_supported
 
-PEAK_WINDOW_SECONDS = 30 * 24 * 3600
+PEAK_WINDOW_SECONDS = 14 * 24 * 3600
 PEAK_REFRESH_SECONDS = 5 * 60
 BASE_LOOKBACK_SECONDS = 15 * 60
 BASE_RETRY_POLL_SECONDS = 5 * 60

@@ -690,7 +690,7 @@
     </div>${stats}`;
   }
 
-  /** 同时显示近 12 小时活动和 30 天累计；累计群数按不同群去重。 */
+  /** 同时显示近 12 小时活动和 14 天累计；累计群数按不同群去重。 */
   function mentionStats(mentions) {
     const recent = mentions && mentions.recent
       ? mentions.recent
@@ -700,6 +700,7 @@
     const recentGroups = Number(recent.groups) || 0;
     const totalCount = Number(total.count) || 0;
     const totalGroups = Number(total.groups) || 0;
+    const totalDays = Number(total.days) || 14;
     if (!totalCount) return "";
     const first = mentions && mentions.first;
     const who = first && (first.displayName || first.senderName || "群友");
@@ -707,7 +708,7 @@
     const firstText = who && group
       ? ` · ${escapeText(who)} 在 ${escapeText(group)} 首次提到`
       : "";
-    return `<div class="wf-call is-mentions">📣 近 12 小时在 ${recentGroups} 个群提到 ${recentCount} 次｜30 天累计在 ${totalGroups} 个群提到 ${totalCount} 次${firstText}</div>`;
+    return `<div class="wf-call is-mentions">📣 近 12 小时在 ${recentGroups} 个群提到 ${recentCount} 次｜${totalDays} 天累计在 ${totalGroups} 个群提到 ${totalCount} 次${firstText}</div>`;
   }
 
   function surgeMoney(value) {
@@ -940,9 +941,10 @@
     };
     const total = mentions.total || recent;
     if (Number(total.count)) {
+      const totalDays = Number(total.days) || 14;
       basis += ` · 近 12 小时在 ${Number(recent.groups) || 0} 个群提到 ${
         Number(recent.count) || 0
-      } 次 · 30 天累计在 ${Number(total.groups) || 0} 个群提到 ${
+      } 次 · ${totalDays} 天累计在 ${Number(total.groups) || 0} 个群提到 ${
         Number(total.count) || 0
       } 次`;
     }

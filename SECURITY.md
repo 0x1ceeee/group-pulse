@@ -54,7 +54,7 @@
 | `data/telegram.session` | 0600 | Telegram 登录态 |
 | `data/api_token` | 0600 | 可访问本地页面接口 |
 | `data/settings.json` | 0600 | 群配置、备注、GMGN Key、`api_hash` |
-| `data/feed.db*` | 0600 | 12 小时普通消息 + 30 天 CA 代表卡 |
+| `data/feed.db*` | 0600 | 12 小时普通消息 + 14 天 CA 代表卡 |
 | `data/board_security.json` | 0600 | 近期 CA 安全判定缓存 |
 | `data/logs/`、`data/avatars/`、`data/stickers/` | 0700 | 元数据、头像、表情 |
 
